@@ -1,0 +1,88 @@
+<div class="vw-topbar">
+  <div class="vw-brand"><span class="vw-logo">◆</span> model-crafter</div>
+  <span id="file" class="vw-pill info" title="the STEP file">–</span>
+  <span id="status" class="vw-pill">reading…</span>
+</div>
+
+<div class="vw-card mc-viewbar" id="viewbar" title="what the 3D view shows: the same in every tab">
+  <span id="selchip" class="mc-chip">nothing selected</span>
+  <button class="vw-btn small" data-v="isolate" title="only the selected parts (I)">Isolate</button>
+  <button class="vw-btn small" data-v="hide" title="the selected parts out of the view (H)">Hide</button>
+  <button class="vw-btn small" data-v="showall" title="every listed part (Shift + H)">Show all</button>
+  <button class="vw-btn small" data-v="zoom" title="the camera on the selection, or on all shown (F)">Zoom</button>
+  <label class="vw-switch" title="the parts not selected drawn faint"><input type="checkbox" id="see"> see-through</label>
+  <span class="vw-seg" id="colours" title="the parts' colours"><button data-v="kind" class="on">by kind</button><button data-v="link">by link</button></span>
+  <span class="vw-seg" id="arrows" title="the robot joints' axes as arrows"><button data-v="off">no arrows</button><button data-v="open" class="on">open joint</button><button data-v="all">all joints</button></span>
+</div>
+
+<nav class="vw-tabs">
+  <button data-tab="parts" title="the assembly tree: select, isolate, hide, zoom">Parts</button>
+  <button data-tab="axes" title="the bores and shafts found on the meshes: look, measure, use for a joint">Axes <span class="vw-count" id="naxes">0</span></button>
+  <button data-tab="explode" title="the parts pulled apart in the 3D view">Explode</button>
+  <button data-tab="robot" title="links (their parts, material, mass), joints (axis, point, limits)">Robot</button>
+  <button data-tab="export" title="create and validate the URDF; the robot folder">Export</button>
+</nav>
+
+<section class="vw-pane" id="tab-parts">
+  <div class="mc-filter">
+    <input type="search" id="search" placeholder="Search parts and assemblies">
+    <button class="mc-kind on" data-k="part">structural <b id="n-part"></b></button>
+    <button class="mc-kind on" data-k="motor">motors <b id="n-motor"></b></button>
+    <button class="mc-kind on" data-k="small">screws, nuts <b id="n-small"></b></button>
+    <button class="vw-btn small" id="expand" title="open every assembly">▾ all</button>
+    <button class="vw-btn small" id="collapse" title="close every assembly but the top level">▸ all</button>
+  </div>
+  <div id="tree" class="mc-tree" tabindex="0"></div>
+  <div id="props" class="mc-props"></div>
+  <div class="vw-hint">Click selects (Ctrl adds, Shift a range), double click zooms, right click: isolate, hide, add to a robot link. The eye shows or hides.
+    In the 3D view: a click, Ctrl + click adds, Shift + drag a box. Keys: H hide, Shift + H show all, I isolate, F zoom, Esc select nothing.</div>
+</section>
+
+<section class="vw-pane" id="tab-axes">
+  <div class="mc-filter">
+    <label>Ø ≥ <input type="number" id="mind" value="4" min="0" step="1" style="width: 4em"> mm</label>
+    <label class="vw-switch"><input type="checkbox" id="axsmall"> screws</label>
+    <label class="vw-switch" title="only the axes through the selected parts"><input type="checkbox" id="axsel"> on the selection</label>
+    <label class="vw-switch" title="every listed axis as a line"><input type="checkbox" id="axall"> show all</label>
+  </div>
+  <div id="axlist" class="mc-tree"></div>
+  <div id="axinfo" class="mc-props"></div>
+  <div class="vw-hint">A click shows the axis (red) and selects its parts; Ctrl + click a second measures between them; right click uses it for a robot joint.
+    Coaxial cylinder faces of several parts (within 2° and 1 mm) are one axis: a motor, its bearing and the next link's bore share one.</div>
+</section>
+
+<section class="vw-pane" id="tab-explode">
+  <div class="vw-card"><h3>Explode</h3>
+    <div class="vw-row"><span class="vw-seg" id="exby"><button data-v="subs" class="on">sub-assemblies</button><button data-v="links">robot links, along their joints</button></span></div>
+    <div class="vw-row"><label style="width: 9em">groups apart</label><input type="range" id="examount" min="0" max="2" step="0.05" value="0" style="flex: 1"></div>
+    <div class="vw-row"><label style="width: 9em">parts apart</label><input type="range" id="exparts" min="0" max="2" step="0.05" value="0" style="flex: 1"></div>
+    <div class="vw-hint">Moves the parts in the 3D view only; picking a joint's faces puts them back as built.</div>
+  </div>
+</section>
+
+<section class="vw-pane" id="tab-robot">
+  <div class="vw-card">
+    <div class="vw-row"><label>Robot name <input type="text" id="rname" style="width: 12em"></label>
+      <label class="vw-switch"><input type="checkbox" id="skipsmall" checked> leave out screws and nuts</label></div>
+    <div class="vw-row">
+      <button class="vw-btn small" id="fromsubs" title="one link a sub-assembly: base first, then numbered ones in order, each on the one before">Links from sub-assemblies</button>
+      <button class="vw-btn small" id="autojoints" title="each joint on the detected axis through both its link's and its parent's parts">Joints from axes</button>
+      <button class="vw-btn small" id="addlink">+ Link</button>
+    </div>
+    <div class="vw-hint" id="robotsay"></div>
+  </div>
+  <div id="links"></div>
+  <div class="vw-card"><h3>Mass and inertia <button class="vw-btn small" id="masses">Calculate</button></h3><div id="masstable" class="vw-hint">from the meshes (SolidCraft's export uses the exact solids)</div></div>
+</section>
+
+<section class="vw-pane" id="tab-export">
+  <div class="vw-card"><h3>Create and validate</h3>
+    <div class="vw-row"><label style="width: 9em">engine</label><select id="engine"><option value="auto">auto</option><option value="solidcraft">SolidCraft (exact solids)</option><option value="own">own (meshes)</option></select></div>
+    <div class="vw-hint" id="enginesay"></div>
+    <div class="vw-row"><label style="width: 9em">mesh chord mm</label><input type="number" id="chord" value="0.1" min="0.001" step="0.01" style="width: 6em"> <span class="vw-hint">SolidCraft: coarser, fewer triangles (MuJoCo takes up to 200 000 a mesh)</span></div>
+    <div class="vw-row"><label style="width: 9em">collision</label><select id="collision"><option value="parts">a convex hull a part</option><option value="hull">one hull a link</option><option value="decompose">decomposed (V-HACD)</option></select> <span class="vw-hint">own engine</span></div>
+    <div class="vw-row"><label style="width: 9em">simulator</label><select id="runner"><option>none</option><option>mujoco</option><option>steel</option><option>isaac</option></select> <span class="vw-hint">runner.kind in the robot's config</span></div>
+    <div class="vw-row"><button class="vw-btn primary" id="export">Create and validate</button> <span id="jobsay" class="vw-hint"></span></div>
+  </div>
+  <div class="vw-card" id="result"></div>
+</section>

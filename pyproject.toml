@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "model-crafter"
+version = "0.1.0"
+description = "A STEP assembly in the browser (viser 3D view and an HTML panel on one port), made into a robot: URDF, meshes, masses, joints"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24", "pyyaml>=6", "trimesh>=4", "scipy>=1.10",
+  "viser>=1.1", "viser-webui @ git+https://github.com/waxz/viser-webui",
+  "cadquery-ocp>=7.7",   # OpenCascade: the STEP's assembly, its parts and their meshes
+]
+
+[project.optional-dependencies]
+check = ["mujoco>=3.2", "pin>=3"]   # the URDF validated: MuJoCo compiles it and holds it, Pinocchio loads it
+dev = ["pytest>=7"]
+
+[project.scripts]
+model-crafter = "model_crafter.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+model_crafter = ["web/*"]
