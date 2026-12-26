@@ -49,6 +49,9 @@
   </div>
 </div>
 
+<!-- the workflow: the steps from a STEP to a simulated robot, each with its state (moved under the ribbon by panel.js) -->
+<div id="flow" class="flow" title="the way from a STEP to a robot: a step's state, a click opens what it needs"></div>
+
 <!-- the resource bar: navigators -->
 <div class="nv-bar" id="navbar">
   <button data-nav="assembly" class="on" title="Assembly navigator: the parts">▤ Assembly</button>
@@ -69,9 +72,17 @@
 <div class="nv" data-pane="assembly"><div id="tree" class="mc-tree" tabindex="0"></div></div>
 <div class="nv" data-pane="robot" hidden><div id="robotnav" class="mc-tree"></div></div>
 <div class="nv" data-pane="axes" hidden>
+  <div class="sb">
+    <span class="vw-seg" id="axmode" title="which axes are listed">
+      <button data-v="sel" class="on" title="the axes of the selected parts: select a part, see its bores and shafts">Selected parts</button>
+      <button data-v="joint" title="the axes through the open joint's link and its parent">Joint's links</button>
+      <button data-v="all" title="every axis found">All</button></span>
+    <button class="sb-mini" id="axiso" title="only the selected parts in the 3D view, with their axes">Isolate</button>
+  </div>
   <div class="sb"><label>Ø ≥ <input type="number" id="mind" value="4" min="0" step="1" style="width: 4em"> mm</label>
-    <label class="vw-switch"><input type="checkbox" id="axsmall"> screws</label>
-    <label class="vw-switch" title="only the axes through the selected parts"><input type="checkbox" id="axsel"> on the selection</label></div>
+    <label class="vw-switch" title="only the axes through two parts or more: a motor, its bearing and the next link's bore share one (the joint candidates)"><input type="checkbox" id="axshared" checked> shared by 2+ parts</label>
+    <label class="vw-switch"><input type="checkbox" id="axsmall"> screws' axes</label>
+    <span class="vw-hint" id="axcount"></span></div>
   <div id="axlist" class="mc-tree"></div>
 </div>
 <div class="nv-props" id="props"></div>

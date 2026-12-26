@@ -29,7 +29,7 @@ const rgb = (k) => `rgb(${LINK_RGB[k % LINK_RGB.length].join(",")})`;
 const KIND = { part: ["◧", "part"], motor: ["⚙", "motor (a solid block)"], small: ["⊙", "screw, nut, pin"] };
 const PRINCIPAL = { "+x": [1, 0, 0], "-x": [-1, 0, 0], "+y": [0, 1, 0], "-y": [0, -1, 0], "+z": [0, 0, 1], "-z": [0, 0, -1] };
 
-const S = { parts: [], byId: new Map(), spec: null, mats: {}, sel: [], shown: [], mode: null, open: new Set(), q: "", kind: "all", last: null, flat: [],
+const S = { axMode: "sel", parts: [], byId: new Map(), spec: null, mats: {}, sel: [], shown: [], mode: null, open: new Set(), q: "", kind: "all", last: null, flat: [],
   axes: [], axActive: [], axAll: false, openLink: 1, loaded: false, nav: "assembly", dlg: null, job: null, skipSmall: true };
 
 async function api(path, body) {
@@ -53,10 +53,12 @@ async function load() {
   for (const key of openKeys()) S.open.add(key);
   if (st.report) S.report = { ...st.report, file: st.file };
   if (st.job && (st.job.state === "done" || st.job.state === "failed")) S.job = st.job;
+  if (S.job && S.job.state === "done" && !S.jobSig) S.jobSig = specSig();   // (an export from before this page: taken as current)
+  vw.api("/api/edits").then((r) => { S.nedits = (r.edits || []).length; renderFlow(); }).catch(() => {});
   renderTree(); renderRobotNav(); loadAxes(); status();
   if (S.dlg) renderDialog();
-  cue(S.spec.links.some((L) => L.parts.length) ? "Robot navigator: a link or a joint (double click edits it); Export → Create URDF when the robot is ready."
-    : "Robot → Links from Sub-assemblies makes a first robot; or select parts and Robot → New Link.");
+  const nx = S.next;
+  cue(nx ? `Next: ${nx.t} — ${nx.hint || nx.d}. (The workflow bar: a click on a step opens what it needs.)` : "The robot is built and checked: open it in robot-studio.");
 }
 function number() {
   const seen = new Map();
@@ -77,7 +79,7 @@ const subOf = (p) => segs(p)[S.depth] || "(top)";
 const linkOf = (id) => (S.spec ? S.spec.links.findIndex((L) => L.parts.includes(id)) : -1);
 const kindOk = (p) => S.kind === "all" || (S.kind === "nosmall" ? p.kind !== "small" : (p.kind || "part") === S.kind);
 const visible = (p) => kindOk(p) && (!S.q || (p.name + " " + p.group).toLowerCase().includes(S.q));
-function status() { if (S.spec) $("st-robot").textContent = `robot ${S.spec.name}: ${S.spec.links.length} links, ${S.spec.links.filter((L) => L.parent).length} joints`; }
+function status() { renderFlow(); if (S.spec) $("st-robot").textContent = `robot ${S.spec.name}: ${S.spec.links.length} links, ${S.spec.links.filter((L) => L.parent).length} joints`; }
 
 // ================================================================ the 3D view
 function viewSync(v) {
@@ -187,7 +189,8 @@ function partMenu(e, ids, title) {
   const links = S.spec ? S.spec.links : [];
   openMenu(e, h("div", { class: "t" }, `${title}${ids.length > 1 ? ` (${ids.length} parts)` : ""}`),
     item("Isolate", () => isolate(ids)), item("Hide", () => hide(ids)), item("Show", () => showMore(ids)), item("Zoom to", () => zoom(ids)),
-    item("Their axes", () => { $("axsel").checked = true; nav("axes"); }),
+    item("Their axes", () => { axMode("sel"); nav("axes"); }),
+    item("Isolate with their axes", () => { axMode("sel"); nav("axes"); isolate(ids); }),
     h("div", { class: "t" }, "Robot"), item("New link of these parts…", () => newLink(ids)),
     ...links.map((L, k) => item(`Add to ${L.name}`, () => takeInto(k, ids))), item("Take out of its link", () => dropParts(ids)));
 }
@@ -214,7 +217,7 @@ function renderRobotNav() {
     const mass = L.mass_kg ? `${L.mass_kg} kg` : `${fmt(L.parts.reduce((a, i) => a + ((S.byId.get(i) || {}).vol_cm3 || 0), 0) * (S.mats[L.material] || 2700) * 1e-6, 3)} kg`;
     rows.push(h("div", { class: "mc-row" + (on ? " sel" : ""), style: `--d:${d}`, title: "click: its parts selected · double click: edit the link", onclick: () => chooseLink(k), ondblclick: () => openDialog("link", k), oncontextmenu: (e) => linkMenu(e, k) },
       h("span", { class: "mc-dot", style: `background:${rgb(k)}` }), h("span", { class: "nm" }, h("b", {}, L.name)),
-      L.parts.length ? null : h("span", { class: "tag", style: "--c:#c0392b" }, "no parts"), h("span", { class: "meta" }, `${L.parts.length} parts · ${mass}`)));
+      L.parts.length ? h("span", { class: "mark ok", title: `${L.parts.length} parts` }, "✓") : h("span", { class: "mark bad", title: "no parts: add them (Edit Link)" }, "!"), h("span", { class: "meta" }, `${L.parts.length} parts · ${mass}`)));
   };
   const seen = new Set();
   const walk = (parent, d) => {
@@ -226,6 +229,7 @@ function renderRobotNav() {
         const J = L.joint, on = S.dlg && S.dlg.kind === "joint" && S.dlg.k === k;
         rows.push(h("div", { class: "mc-row joint" + (on ? " sel" : ""), style: `--d:${d}`, title: "click: its arrow · double click: edit the joint", onclick: () => chooseLink(k, true), ondblclick: () => openDialog("joint", k), oncontextmenu: (e) => linkMenu(e, k) },
           h("span", { class: "ic ax" }, J.type === "prismatic" ? "⇕" : J.type === "fixed" ? "▬" : "⟲"), h("span", { class: "nm" }, J.name),
+          (() => { const c = jointCheck(L); return h("span", { class: "mark " + (c.ok ? (c.soft ? "soft" : "ok") : "bad"), title: c.why }, c.ok ? (c.soft ? "◐" : "✓") : "!"); })(),
           h("span", { class: "meta" }, `${J.type} · ${axisText(J)}`)));
         linkRow(k, d + 1); walk(L.name, d + 1);
       } else { linkRow(k, d); walk(L.name, d + 1); }
@@ -246,7 +250,7 @@ function linkMenu(e, k) {
 // ---- the Axes navigator (reference geometry)
 async function loadAxes() {
   const r = await api("/api/axes", { min_d_mm: +$("mind").value || 0, small: $("axsmall").checked });
-  S.axes = r.axes; S.axActive = []; $("naxes").textContent = S.axes.length;
+  S.axes = r.axes; S.axActive = []; $("naxes").textContent = S.axes.length; renderFlow(); renderRobotNav();
   renderAxes();
 }
 const axDia = (a) => (a.diameters_mm.length > 1 ? `Ø ${a.diameters_mm[0]}–${a.diameters_mm[a.diameters_mm.length - 1]}` : `Ø ${a.diameters_mm[0]}`);
@@ -259,17 +263,53 @@ function onLine(a, axis, origin) {
   return Math.hypot(...d.map((x, i) => x - t * a.axis[i])) < 1.5;
 }
 const jointsOn = (a) => (S.spec ? S.spec.links.filter((L) => L.parent && L.joint && onLine(a, L.joint.axis, L.joint.origin_mm)).map((L) => L.joint.name) : []);
-const axListed = () => { const sel = new Set(S.sel); return $("axsel").checked && sel.size ? S.axes.filter((a) => a.parts.some((p) => sel.has(p))) : S.axes; };
+// which axes the navigator lists: those of the selected parts (the default), those through the open joint's link and its parent, or all
+function axParts() {
+  if (S.axMode === "all") return null;
+  if (S.axMode === "joint") {
+    const k = S.dlg && S.dlg.kind === "joint" ? S.dlg.k : S.openLink, L = S.spec && S.spec.links[k];
+    if (!L) return new Set();
+    const par = S.spec.links.find((x) => x.name === L.parent);
+    return new Set([...L.parts, ...(par ? par.parts : [])]);
+  }
+  return new Set(S.sel);
+}
+function axListed() {
+  const P = axParts(), shared = $("axshared") ? $("axshared").checked : true;
+  const base = shared ? S.axes.filter((a) => a.parts.length >= 2) : S.axes;
+  if (!P) return base;
+  const hit = (a) => a.parts.filter((i) => P.has(i)).length;
+  const both = (a) => {   // (for a joint: an axis through both links first)
+    if (S.axMode !== "joint") return 0;
+    const k = S.dlg && S.dlg.kind === "joint" ? S.dlg.k : S.openLink, L = S.spec.links[k], par = L && S.spec.links.find((x) => x.name === L.parent);
+    return L && par && a.parts.some((i) => L.parts.includes(i)) && a.parts.some((i) => par.parts.includes(i)) ? 1 : 0;
+  };
+  return base.filter((a) => hit(a) > 0).sort((x, y) => both(y) - both(x) || hit(y) - hit(x) || y.area_mm2 - x.area_mm2);
+}
+function axMode(m) { S.axMode = m; vw.seg($("axmode"), m); renderAxes(); }
 function renderAxes() {
   const el = $("axlist"); if (!el) return;
   const act = new Set(S.axActive), list = axListed();
-  put(el, list.length ? list.slice(0, 300).map((a) => {
+  const P = axParts();
+  $("axcount").textContent = `${list.length} of ${S.axes.length}`;
+  const empty = !S.axes.length ? "finding the bores and shafts…" : S.axMode === "sel" && !S.sel.length ? "Select a part (in the Assembly navigator or the 3D view): its bores and shafts are listed here and drawn."
+    : S.axMode === "joint" && !(P && P.size) ? "Open a joint (or choose a link in the Robot navigator): the axes through its link and its parent are listed."
+    : $("axshared").checked ? "no axis shared with another part here: untick shared by 2+ parts to see the parts' own holes" : "no axis at this diameter through these parts (lower Ø ≥, or tick screws' axes)";
+  const groups = new Map();   // (identical axes: same direction, diameters and parts: a bolt circle's holes, one row)
+  for (const a of list) {
+    const key = `${axDir(a)}|${a.diameters_mm.join(",")}|${a.parts.join(",")}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(a);
+  }
+  S.axGroups = [...groups.values()];
+  put(el, list.length ? S.axGroups.slice(0, 300).map((g) => {
+    const a = g[0], n = g.length;
     const names = a.parts.slice(0, 3).map((i) => label(S.byId.get(i) || { name: i })).join(", ") + (a.parts.length > 3 ? ` +${a.parts.length - 3}` : "");
     return h("div", { class: "mc-row" + (act.has(a.i) ? " sel" : ""), title: `${axDia(a)} mm · along ${axDir(a)} · through (${a.origin_mm.join(", ")}) mm · ${a.faces.length} faces`,
       onclick: (e) => axClick(e, a.i), ondblclick: () => zoom(a.parts), oncontextmenu: (e) => axMenu(e, a) },
-      h("span", { class: "ic ax" }, "⌀"), h("span", { class: "dia" }, axDia(a)), h("span", { class: "dir" }, axDir(a)), h("span", { class: "nm vw-hint" }, names),
+      h("span", { class: "ic ax" }, "⌀"), h("span", { class: "dia" }, axDia(a)), h("span", { class: "dir" }, axDir(a)), n > 1 ? h("span", { class: "tag", style: "--c:#64748b", title: `${n} axes alike (holes of a pattern)` }, `×${n}`) : null, h("span", { class: "nm vw-hint" }, names),
       ...jointsOn(a).map((j) => h("span", { class: "tag", style: "--c:#e0612b" }, j)), h("span", { class: "meta" }, `${a.parts.length} parts`));
-  }) : h("div", { class: "vw-hint", style: "padding: 8px" }, S.axes.length ? "no axis through the selected parts" : "finding the bores and shafts…"));
+  }) : h("div", { class: "vw-hint", style: "padding: 8px" }, empty));
   axLines();
 }
 function axClick(e, i) {
@@ -277,12 +317,14 @@ function axClick(e, i) {
   const measuring = S.dlg && S.dlg.kind === "measure";
   S.axActive = e.ctrlKey || e.metaKey || measuring ? (S.axActive.includes(i) ? S.axActive.filter((x) => x !== i) : [...S.axActive, i].slice(-2)) : [i];
   const parts = [...new Set(S.axActive.flatMap((k) => S.axes[k].parts))];
-  if (!$("axsel").checked && parts.length) select(parts); else renderAxes();
+  if (S.axMode === "all" && parts.length) select(parts); else renderAxes();   // (filtered by the selection: the selection stays)
   if (measuring) renderDialog();
 }
 function axLines() {
   const show = S.nav === "axes" || S.axAll || (S.dlg && ["measure", "joint"].includes(S.dlg.kind));
-  const idx = new Set([...(S.axAll ? axListed().map((a) => a.i) : []), ...S.axActive]);
+  const listed = show ? axListed() : [];
+  const many = S.axAll || (axParts() && listed.length <= 40);   // (the listed axes drawn when they are few: a part's own, a joint's links')
+  const idx = new Set([...(many ? listed.map((a) => a.i) : []), ...S.axActive]);
   const lines = show ? [...idx].filter((i) => S.axes[i]).map((i) => { const a = S.axes[i]; return { axis: a.axis, origin_mm: a.origin_mm, length_mm: a.length_mm, active: S.axActive.includes(i), label: S.axActive.includes(i) ? `${axDia(a)} ${axDir(a)}` : "" }; }) : [];
   const sig = JSON.stringify(lines);
   if (sig !== S.axSig) { S.axSig = sig; api("/api/axes_show", { lines }); }
@@ -306,6 +348,56 @@ function measure() {
   const cn = Math.hypot(...c), t = w.reduce((s, x, i) => s + x * a.axis[i], 0);
   return { ang, dist: cn < 1e-6 ? Math.hypot(...w.map((x, i) => x - t * a.axis[i])) : Math.abs(w.reduce((s, x, i) => s + x * c[i], 0)) / cn };
 }
+
+// ================================================================ the workflow: from a STEP to a simulated robot, each step's state
+function jointCheck(L) {   // a joint's state: on a detected axis (the bore it turns in), its limits set
+  const J = L.joint;
+  if (!J || J.type === "fixed") return { ok: true, why: "fixed" };
+  const on = S.axes.some((a) => onLine(a, J.axis, J.origin_mm));
+  const lim = J.type === "revolute" && Math.abs(J.lower + 180) < 1e-6 && Math.abs(J.upper - 180) < 1e-6;
+  if (!on) return { ok: false, why: "its axis is on no bore or shaft found in the parts" };
+  if (lim) return { ok: true, soft: true, why: "on a bore; its limits are the default ±180°" };
+  return { ok: true, why: "on a bore, limits set" };
+}
+function flowSteps() {
+  const links = S.spec ? S.spec.links : [], loaded = S.loaded;
+  const empty = links.filter((L) => !L.parts.length), inLink = new Set(links.flatMap((L) => L.parts));
+  const loose = S.parts.filter((p) => p.kind !== "small" && !inLink.has(p.id));
+  const joints = links.filter((L) => L.parent && L.joint), bad = joints.filter((L) => !jointCheck(L).ok), soft = joints.filter((L) => jointCheck(L).soft);
+  const typed = links.filter((L) => L.mass_kg).length, mats = new Set(links.map((L) => L.material));
+  const j = S.job, current = j && j.state === "done" && S.jobSig === specSig();
+  const robotOk = links.length > 1 && !empty.length;
+  return [
+    { k: "open", n: 1, t: "Open STEP", st: loaded ? "done" : "todo", d: loaded ? `${S.parts.length} parts` : "reading…", go: () => openDialog("open"), hint: "Open the assembly." },
+    { k: "prep", n: 2, t: "Prepare", st: S.nedits ? "done" : "opt", d: S.nedits ? `${S.nedits} edit${S.nedits > 1 ? "s" : ""}` : "optional: edit the assembly", go: () => { ribbon("assembly"); cue("Assembly → Delete Parts, Move / Rotate, Replace, Insert (on the server), or Edit in SolidCraft."); }, hint: "" },
+    { k: "links", n: 3, t: "Links", st: !loaded ? "todo" : links.length < 2 ? "todo" : empty.length ? "bad" : loose.length ? "warn" : "done",
+      d: links.length < 2 ? "make the robot's links" : empty.length ? `${empty.map((L) => L.name).join(", ")} without parts` : loose.length ? `${links.length} links · ${loose.length} parts in none` : `${links.length} links`,
+      go: () => { if (links.length < 2) { ribbon("robot"); cue("Robot → Links from Sub-assemblies makes a first robot (a link a sub-assembly), or select parts and New Link."); } else if (empty.length) openDialog("link", links.indexOf(empty[0])); else { nav("robot"); if (loose.length) { select(loose.map((p) => p.id)); cue(`${loose.length} structural parts in no link are selected: add them to a link (right click → Add to …), or leave them out.`); } } },
+      hint: links.length < 2 ? "Robot → Links from Sub-assemblies makes a first robot." : "" },
+    { k: "joints", n: 4, t: "Joints", st: !robotOk ? "todo" : !joints.length ? "todo" : bad.length ? "warn" : "done",
+      d: !joints.length ? "place the joints" : bad.length ? `${bad.length} of ${joints.length} not on a bore` : soft.length ? `${joints.length} on bores · ${soft.length} default limits` : `${joints.length} on bores`,
+      go: () => { if (bad.length) openDialog("joint", links.indexOf(bad[0])); else if (!joints.length) { ribbon("robot"); cue("Robot → Joints from Axes puts each joint on the bore its link and parent share."); } else if (soft.length) openDialog("joint", links.indexOf(soft[0])); else nav("robot"); },
+      hint: bad.length ? `Joint ${bad[0].joint.name}: ${jointCheck(bad[0]).why}. Robot → Joints from Axes, or edit it.` : "" },
+    { k: "mass", n: 5, t: "Mass", st: !robotOk ? "todo" : "done", d: !robotOk ? "after the links" : typed ? `${typed} typed · ${links.length - typed} from material` : `from ${[...mats].join(", ")}`,
+      go: () => openDialog("mass"), hint: "" },
+    { k: "urdf", n: 6, t: "Create URDF", st: !robotOk || !joints.length ? "todo" : j && j.state === "running" ? "run" : current ? (j.result.validation.ok ? "done" : "bad") : j && j.state === "done" ? "warn" : j && j.state === "failed" ? "bad" : "todo",
+      d: j && j.state === "running" ? "building…" : current ? (j.result.validation.ok ? `✓ ${j.result.validation.checks.length} checks · ${j.result.mass_kg} kg` : "✗ some checks failed") : j && j.state === "done" ? "out of date: the robot changed" : j && j.state === "failed" ? "failed" : "build and check it",
+      go: () => openDialog("urdf"), hint: "Export → Create URDF builds the robot and checks it." },
+    { k: "sim", n: 7, t: "Simulate", st: current && j.result.validation.ok ? "done" : "todo", d: current && j.result.validation.ok ? "open in robot-studio" : "after the URDF",
+      go: () => { if (current) { openDialog("urdf"); cue(`In robot-studio: python -m worldstudio ${j.result.project.replace(/\/project\.yaml$/, "")}`); } else openDialog("urdf"); }, hint: "" },
+  ];
+}
+const specSig = () => JSON.stringify(S.spec ? S.spec.links.map((L) => [L.name, L.parent, [...L.parts].sort((a, b) => a - b), L.material, L.mass_kg || null, L.joint]) : null);   // (what the URDF is made of)
+function renderFlow() {
+  const el = $("flow"); if (!el) return;
+  const steps = flowSteps(), next = steps.find((x) => x.st !== "done" && x.st !== "opt");
+  put(el, steps.flatMap((x, i) => [i ? h("span", { class: "flow-arrow" }, "›") : null,
+    h("button", { class: `flow-step ${x.st}${next && next.k === x.k ? " next" : ""}`, title: x.d, onclick: x.go },
+      h("span", { class: "flow-n" }, x.st === "done" ? "✓" : x.st === "warn" || x.st === "bad" ? "!" : x.n),
+      h("span", { class: "flow-t" }, h("b", {}, x.t), h("span", { class: "flow-d" }, x.d)))]));
+  S.next = next;
+}
+function ribbon(t) { const b = document.querySelector(`#rbtabs [data-rb="${t}"]`); if (b) b.click(); }
 
 // ================================================================ the robot (the definition)
 let saveT = null;
@@ -375,7 +467,7 @@ function openDialog(kind, k) {
     S.openLink = k; arrowsSync();
   }
   S.dlg = { kind, k, snap: DLG[kind].spec ? JSON.stringify(S.spec) : null };
-  if (kind === "measure" || kind === "joint") nav("axes"); else if (kind === "link") nav("assembly");
+  if (kind === "joint") { S.axMode = "joint"; vw.seg($("axmode"), "joint"); nav("axes"); } else if (kind === "measure") nav("axes"); else if (kind === "link") nav("assembly");
   if (kind === "mass") massCalc();
   renderDialog(); renderRobotNav(); axLines();
   cue(DLG[kind].cue);
@@ -523,7 +615,7 @@ function urdfBody() {
       row(h("label", { class: "k" }, "collision"), sel("collision", [["parts", "a convex hull a part"], ["hull", "one hull a link"], ["decompose", "decomposed (V-HACD)"]])),
       row(h("label", { class: "k" }, "simulator"), sel("runner", [["none", "none"], ["mujoco", "MuJoCo"], ["steel", "Steel"], ["isaac", "Isaac Sim"]]))),
     row(h("button", { class: "vw-btn primary", id: "createurdf", disabled: j && j.state === "running", onclick: async () => {
-      S.job = { state: "running", elapsed: 0, log: "starting…" }; renderDialog();
+      S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
       try { await api("/api/export", o); } catch (e) { S.job = null; renderDialog(); }
     } }, "Create and validate")),
     res.length ? grp("Result", ...res) : null];
@@ -647,6 +739,7 @@ function shell() {
   const app = document.getElementById("vw-app");   // the ribbon over the whole width, the cue line under everything
   document.body.classList.add("mc-shell");
   document.body.insertBefore($("ribbon"), app);
+  document.body.insertBefore($("flow"), app);
   document.body.append($("cue"));
   const hud = $("hud"), viewEl = document.getElementById("vw-view");
   viewEl.append(hud); hud.hidden = false;
@@ -696,7 +789,9 @@ document.addEventListener("DOMContentLoaded", () => {
   $("expand").addEventListener("click", () => { const walk = (n) => { for (const c of n.kids.values()) { S.open.add(c.key); walk(c); } }; walk(S.root); renderTree(); });
   $("collapse").addEventListener("click", () => { S.open = new Set(openKeys()); renderTree(); });
   for (const id of ["mind", "axsmall"]) $(id).addEventListener("change", loadAxes);
-  $("axsel").addEventListener("change", renderAxes);
+  $("axshared").addEventListener("change", renderAxes);
+  $("axmode").addEventListener("change", () => { S.axMode = vw.seg($("axmode")); renderAxes(); });
+  $("axiso").addEventListener("click", () => { if (S.sel.length) { axMode("sel"); isolate(S.sel); } else cue("Select parts first: Isolate shows only them, with their axes."); });
   $("upfile").addEventListener("change", (e) => uploadStep(e.target.files[0]));
   vw.on("status", (d) => say(d.text, d.loaded ? "ok" : ""));
   vw.on("reloading", (d) => { S.loaded = false; say(`opening ${d.file}…`); cue(`Opening ${d.file}: reading and meshing (a few minutes for a new file).`); });
@@ -710,7 +805,7 @@ document.addEventListener("DOMContentLoaded", () => {
     S.pickSay = inf.kind === "cylinder" ? `picked: a bore or shaft Ø ${fmt(inf.radius_mm * 2)} mm, ${inf.faces} face${inf.faces > 1 ? "s" : ""}` : inf.kind === "plane" ? `picked: a flat flange (${inf.faces} face${inf.faces > 1 ? "s" : ""})` : "no bore, shaft or flange in these faces: click others";
     cue(S.pickSay); renderRobotNav(); if (S.dlg) renderDialog();
   });
-  vw.on("job", (d) => { S.job = d; if (S.dlg && S.dlg.kind === "urdf") renderDialog(); if (d.state !== "running") cue(d.state === "done" ? (d.result.validation.ok ? "The URDF passed every check: the robot folder is written." : "Some checks failed: see Create URDF.") : `Export failed: ${d.error}`); });
+  vw.on("job", (d) => { S.job = d; if (d.state === "done") S.jobSig = S.exportSig || specSig(); renderFlow(); if (S.dlg && S.dlg.kind === "urdf") renderDialog(); if (d.state !== "running") cue(d.state === "done" ? (d.result.validation.ok ? "The URDF passed every check: the robot folder is written." : "Some checks failed: see Create URDF.") : `Export failed: ${d.error}`); });
   document.addEventListener("keydown", (e) => {
     const t = e.target; if (t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) || e.altKey || !S.loaded) return;
     const k = e.key.toLowerCase();

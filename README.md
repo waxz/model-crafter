@@ -8,6 +8,19 @@ A STEP assembly in the browser, made into a robot. One local web page: the 3D vi
 python -m model_crafter ARM.step [--out DIR] [--port 8300]
 ```
 
+![The workflow bar under the ribbon, the Robot navigator with its marks, the joints' axes in the 3D view](docs/images/1-overview.png)
+
+| | |
+|---|---|
+| ![A motor selected and isolated: its axes listed and drawn](docs/images/2-part-axes.png) | ![A joint's dialog: its axis from the bores its links share](docs/images/3-joint-dialog.png) |
+| **Axes of the selected part**: select a part, Isolate: its bores and shafts listed (shared by 2+ parts; a bolt circle as one row) and drawn | **Joint dialog**: the axis from a detected bore (the Axes navigator lists the joint's links' axes first), its point, limits; ✓ Apply ✕ |
+| ![Create URDF: the engine, the checks](docs/images/4-create-urdf.png) | ![Move / Rotate: an assembly edit on the STEP itself](docs/images/5-assembly-edit.png) |
+| **Create URDF**: the engine (SolidCraft's exact solids or the own), the checks it passed | **Assembly edits** on the STEP itself (server side, OpenCascade): delete, move or rotate, replace, insert, undo |
+
+
+A **workflow bar** under the ribbon leads the work: Open STEP › Prepare › Links › Joints › Mass › Create URDF › Simulate, each step
+with its state and what it lacks, the next one outlined; a click on a step opens what it needs.
+
 Laid out as SolidWorks and NX are: a **ribbon** of commands by task over the whole width (Assembly, Robot, Evaluate, Export);
 on the left the **navigators** (Assembly: the parts; Robot: links and joints as a chain; Axes: the detected bores and shafts) with
 a **selection bar** (type filter, search); a command opens its **dialog** above the navigators (PropertyManager / docked dialog:
@@ -16,11 +29,13 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
 
 - **Parts**: the assembly tree (assemblies, sub-assemblies, parts; same-named parts numbered `<1>`, `<2>`). A click selects (Ctrl
   adds, Shift a range), a double click zooms, the eye hides or shows, a right click isolates, hides or puts the parts into a robot
-  link. A click in the 3D view selects too (Ctrl + click adds, Shift + drag a box). One **view bar** for every tab: Isolate, Hide,
-  Show all, Zoom, see-through, colours by kind or by robot link, the joints' arrows. Keys: H, Shift + H, I, F, Esc.
+  link. A click in the 3D view selects too (Ctrl + click adds, Shift + drag a box). The heads-up toolbar over the 3D view: zoom
+  to fit or to the selection, Top / Front / Side / Iso, hide, show all, isolate, transparency. Keys: H, Shift + H, I, F, Esc.
 - **Axes**: the bores and shafts found on the meshes; coaxial cylinder faces of several parts (within 2° and 1 mm) are one axis,
-  so a joint shows as one line through the motor, its bearing and the next link's bore. A click draws it and selects its parts;
-  Ctrl + click a second measures the angle and distance between them; a right click uses it for a joint.
+  so a joint shows as one line through the motor, its bearing and the next link's bore. The navigator lists the axes of the
+  **selected parts** (or of the open joint's links, or all), only those **shared by 2+ parts** unless asked (the joint
+  candidates), alike holes (a bolt circle) as one row, and draws them; **Isolate** shows the selected parts alone with their axes.
+  Ctrl + click a second axis measures the angle and distance between them; a right click uses it for a joint.
 - **Explode**: sub-assemblies, or robot links along their joints, apart; then the parts apart.
 - **Robot**: links (their parts, a material or a typed mass), joints (parent, type; the axis from a detected axis, faces picked in
   the 3D view, ±x/±y/±z or typed, ⇄ Flip; its point; limits, effort, speed). *Links from sub-assemblies* and *Joints from axes*

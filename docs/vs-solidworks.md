@@ -77,6 +77,15 @@ is from its own feature list (`solidcraft-cli commands`, 1 247 commands) and wha
 | The URDF validated (Pinocchio, MuJoCo, gravity hold) | ✗ | ✓ | ✗ |
 | Opened in a simulator | ✗ | ✓ robot-studio | ✗ |
 
+## 7. How the work is led
+
+| | SolidWorks | model-crafter |
+|---|---|---|
+| The order of the work shown | Simulation's study tree: each step (parts, connections, fixtures, loads, mesh, results) with a mark when it is set or wrong; add-ins such as the URDF exporter walk their steps | the **workflow bar** under the ribbon: Open STEP › Prepare (optional) › Links › Joints › Mass › Create URDF › Simulate, each with its state (✓ done, ! needs work, a number: not yet), a one-line reason, the next step outlined; a click opens what the step needs (the dialog, the navigator, the parts to deal with selected) |
+| What needs work, where it is | marks in the trees (a red mark on a feature or a study item that fails, a yellow one with a warning) | marks in the Robot navigator: a link with no parts (!), a joint not on any bore or shaft (!), a joint with the default ±180° limits (◐), ✓ otherwise |
+| What to do now | the PropertyManager's message box; the status bar's prompts | the cue line: "Next: Links — 8 links · 2 parts in none", and each dialog's own prompt |
+| A result made from what has changed since | a study marked out of date (to run again) when the model changes | Create URDF marked "out of date: the robot changed" when the links, parts, masses or joints change after it was made |
+
 ## The split
 
 - **SolidWorks** is the full CAD program. Robots come out of it only through an add-in, and it does not check the URDF.
