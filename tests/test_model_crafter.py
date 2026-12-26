@@ -102,3 +102,75 @@ def test_own_engine_builds_and_validates_a_robot_folder(tmp_path):
     out = tmp_path / "out"
     assert (out / "project.yaml").is_file() and (out / "robot" / "arm.urdf").is_file()
     assert "joints: [j1]" in (out / "robot" / "arm.yaml").read_text()
+
+
+def test_an_edited_files_parts_are_found_again_renumbered_renamed_or_split():
+    from model_crafter.model import remap_parts
+
+    refs = {10: {"name": "MOTOR", "vol_cm3": 100.0, "bbox_mm": [0, 0, 0, 50, 50, 50]},
+            11: {"name": "MOTOR", "vol_cm3": 100.0, "bbox_mm": [200, 0, 0, 250, 50, 50]},
+            12: {"name": "BRACKET", "vol_cm3": 20.0, "bbox_mm": [0, 0, 60, 80, 10, 70]},
+            13: {"name": "HANDLE", "vol_cm3": 5.0, "bbox_mm": [0, 100, 0, 10, 110, 40]},      # deleted in the edit
+            14: {"name": "SLIDER", "vol_cm3": 3.0, "bbox_mm": [300, 0, 0, 310, 30, 20]}}      # written as two solids
+    parts = [{"id": 0, "name": "MOTOR", "vol_cm3": 100.0, "bbox_mm": [200, 0, 0, 250, 50, 50]},
+             {"id": 1, "name": "MOTOR", "vol_cm3": 100.2, "bbox_mm": [0.3, 0, 0, 50.3, 50, 50]},
+             {"id": 2, "name": "Part1", "vol_cm3": 20.0, "bbox_mm": [0, 0, 60, 80, 10, 70]},    # renamed by the writer
+             {"id": 3, "name": "SOLID", "vol_cm3": 1.8, "bbox_mm": [300, 0, 0, 310, 18, 20]},
+             {"id": 4, "name": "SOLID", "vol_cm3": 1.2, "bbox_mm": [300, 18, 0, 310, 30, 20]},
+             {"id": 5, "name": "NEW", "vol_cm3": 9.0, "bbox_mm": [500, 0, 0, 520, 20, 20]}]
+    moved, lost = remap_parts(refs, parts)
+    assert moved == {10: [1], 11: [0], 12: [2], 14: [3, 4]} and lost == [13]
+
+
+def _assembly_step(tmp: Path) -> Path:
+    """A STEP assembly: TOP holds BASE and the sub-assembly LINK (ARMBOX, SHAFT)."""
+    pytest.importorskip("OCP")
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPCAFControl import STEPCAFControl_Writer
+    from OCP.STEPControl import STEPControl_AsIs
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TDocStd import TDocStd_Document
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.XCAFApp import XCAFApp_Application
+    from OCP.XCAFDoc import XCAFDoc_DocumentTool
+
+    doc = TDocStd_Document(TCollection_ExtendedString("XmlOcaf"))
+    XCAFApp_Application.GetApplication_s().NewDocument(TCollection_ExtendedString("MDTV-XCAF"), doc)
+    st = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    named = lambda lab, n: (TDataStd_Name.Set_s(lab, TCollection_ExtendedString(n)), lab)[1]   # noqa: E731
+    top, link = named(st.NewShape(), "TOP"), named(st.NewShape(), "LINK")
+    base = named(st.AddShape(BRepPrimAPI_MakeBox(gp_Pnt(-50, -50, 0), 100, 100, 40).Shape(), False), "BASE")
+    arm = named(st.AddShape(BRepPrimAPI_MakeBox(gp_Pnt(-15, -15, 60), 200, 30, 30).Shape(), False), "ARMBOX")
+    shaft = named(st.AddShape(BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 30), gp_Dir(0, 0, 1)), 8, 40).Shape(), False), "SHAFT")
+    st.AddComponent(link, arm, TopLoc_Location())
+    st.AddComponent(link, shaft, TopLoc_Location())
+    st.AddComponent(top, base, TopLoc_Location())
+    st.AddComponent(top, link, TopLoc_Location())
+    st.UpdateAssemblies()
+    w = STEPCAFControl_Writer()
+    w.SetNameMode(True)
+    w.Transfer(doc, STEPControl_AsIs)
+    out = tmp / "asm.step"
+    assert w.Write(str(out)) == IFSelect_RetDone
+    return out
+
+
+def test_assembly_edits_delete_and_move_on_the_step_itself(tmp_path):
+    from model_crafter import assembly_edit as ae
+    from model_crafter.step_parts import scan_ocp
+
+    step = _assembly_step(tmp_path)
+    info = scan_ocp(step, tmp_path / "scan", log=lambda s: None)
+    ids = {p["name"]: p["id"] for p in info["parts"]}
+    assert set(ids) == {"BASE", "ARMBOX", "SHAFT"} and all(len(p["path"]) >= 2 for p in info["parts"])
+    job = {"parts": {str(p["id"]): p["path"] for p in info["parts"]},
+           "ops": [{"op": "delete", "ids": [ids["SHAFT"]]}, {"op": "move", "ids": [ids["ARMBOX"]], "translate": [10, 0, 0]}]}
+    res = ae.edit(str(step), str(tmp_path / "edited.step"), job, log=lambda s: None)
+    assert res["deleted"] == [ids["SHAFT"]] and list(res["moved"]) == [str(ids["ARMBOX"])]
+    again = {p["name"]: p for p in scan_ocp(tmp_path / "edited.step", tmp_path / "scan2", log=lambda s: None)["parts"]}
+    assert set(again) == {"BASE", "ARMBOX"}                                   # the shaft gone, no loose copy of it left
+    assert abs(again["ARMBOX"]["bbox_mm"][0] - (-15 + 10)) < 0.2              # moved 10 mm along x
+    assert abs(again["BASE"]["bbox_mm"][0] - (-50)) < 0.2                     # the base where it was

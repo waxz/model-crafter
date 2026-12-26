@@ -4,8 +4,15 @@ A STEP assembly in the browser, made into a robot. One local web page: the 3D vi
 ([viser-webui](https://github.com/waxz/viser-webui)).
 
 ```
-python -m model_crafter ARM.step [--out DIR] [--port 8300]      # http://127.0.0.1:8300
+./run.sh ARM.step [OUT_DIR] [PORT]          # this machine: the venv, viser-webui and SolidCraft set up; http://127.0.0.1:8300
+python -m model_crafter ARM.step [--out DIR] [--port 8300]
 ```
+
+Laid out as SolidWorks and NX are: a **ribbon** of commands by task over the whole width (Assembly, Robot, Evaluate, Export);
+on the left the **navigators** (Assembly: the parts; Robot: links and joints as a chain; Axes: the detected bores and shafts) with
+a **selection bar** (type filter, search); a command opens its **dialog** above the navigators (PropertyManager / docked dialog:
+✓ OK, Apply, ✕ Cancel, which undoes what the dialog changed); the 3D view has the **heads-up toolbar** (view commands only); a **cue
+line** at the bottom says what to do next, beside the status (selection, parts, robot, MMGS).
 
 - **Parts**: the assembly tree (assemblies, sub-assemblies, parts; same-named parts numbered `<1>`, `<2>`). A click selects (Ctrl
   adds, Shift a range), a double click zooms, the eye hides or shows, a right click isolates, hides or puts the parts into a robot
@@ -19,6 +26,16 @@ python -m model_crafter ARM.step [--out DIR] [--port 8300]      # http://127.0.0
   the 3D view, ±x/±y/±z or typed, ⇄ Flip; its point; limits, effort, speed). *Links from sub-assemblies* and *Joints from axes*
   make a first guess. Masses and inertia from the meshes.
 - **Export**: create and validate the URDF with one of two engines, then write a robot folder.
+- **Edit the assembly** (Assembly → Delete Parts, Move / Rotate, Replace Part, Insert Part, Undo Edit): done on the server with
+  OpenCascade (`assembly_edit.py`), on the STEP itself: each edit writes a new version (`DIR/steps/<file>.eN.step`) and opens it;
+  the robot's links are carried over exactly (the edit moves the robot's record of the parts it moved); Undo Edit opens the
+  version before, with the robot as it was. A sub-assembly whose parts are all selected is deleted or moved as a whole.
+- **Edit** (the round trip with [SolidCraft](https://github.com/tangency-labs/solidcraft)): *Download STEP*, *Edit in SolidCraft*
+  (its web editor, served by model-crafter on the same port, in a new tab: drag the STEP in, edit the parts and the assembly,
+  File → Export STEP), *Load Edited STEP* (uploaded in chunks), or *Open STEP…* by its path (SolidCraft's desktop app). The open
+  file is watched: saved over, it is read again. The robot's links keep their parts: each part found again by name, volume and
+  place, a renamed part by volume and place, a part written as several solids by the solids inside its box whose volumes add up;
+  what is not found is reported and left out of its link.
 
 | engine | masses and inertias | URDF links | needs |
 |---|---|---|---|
@@ -45,7 +62,7 @@ definition, saved as it is edited; robot-studio's `cad_robot.json` is the same f
 ```
 pip install -e .            # numpy, trimesh, viser, viser-webui, cadquery-ocp (OpenCascade)
 pip install -e .[check]     # MuJoCo and Pinocchio for the validation
-python tools/get_solidcraft_cli.py   # optional: SolidCraft's command line (Linux x86_64, about 180 MB, pinned and checked)
+python tools/get_solidcraft.py      # optional: SolidCraft (pinned, checked): its command line (exact masses, Linux x86_64) and its web editor (Edit)
 ```
 
 `step_parts.py` and `urdf_builder.py` come from robot-studio's worldstudio (2026-12-26), copied so this runs on its own.
@@ -58,3 +75,15 @@ the sub-assemblies and joints from the axes gave 8 links and 7 joints. Both engi
 closed solids (their convex hulls). The page: the tree, selection both ways, Isolate and Show all, the axes and a measure (j2 to
 j3: parallel, 264.00 mm), a joint's detected axis, faces picked by a click in the 3D view, the export. Tried in a headless
 browser with software rendering, not with a mouse on a real screen.
+
+The round trip (2026-12-27): SolidCraft's command line deleted one linked part (the arm handle) and wrote the assembly again (a
+69 MB STEP, 336 parts: SolidCraft writes each solid of a multi-solid part as a part of its own, named SOLID). Loaded in the page
+(uploaded, then again by its path): 70 of the robot's 71 parts found again, 5 of them split into several solids, the handle
+reported missing; the URDF from it passed every check. Saving over the open file (touched) read it again by itself in about a
+minute. SolidCraft's web editor opened from the page with its API; editing in it by hand was not tried here.
+
+Editing the STEP in place without a download: what was tried and what works, [docs/edit-in-place.md](docs/edit-in-place.md).
+
+Assembly edits (2026-12-27, the reBot): the arm handle deleted and the gripper (49 parts) moved 20 mm in one edit: written in about
+20 s, opened in about 36 s (read and meshed again); 70 of 70 linked parts carried over, link3 one part fewer; the new file has
+325 parts with their names, the gripper 20 mm along; Undo Edit brought the original and the robot back.

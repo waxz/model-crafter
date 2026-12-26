@@ -1,0 +1,89 @@
+# model-crafter (with SolidCraft) against SolidWorks
+
+What a SolidWorks user does with an assembly on the way to a robot model, step by step: what SolidWorks offers, what model-crafter
+offers, and what SolidCraft (0.73, its desktop or web app, and its command line that model-crafter drives) adds. The SolidWorks
+column is written from SolidWorks' documented features, not checked side by side against an installation. The SolidCraft column
+is from its own feature list (`solidcraft-cli commands`, 1 247 commands) and what was tried here.
+
+✓ done · ◐ partly · ✗ not there · — on purpose not there.
+
+## 1. Open and browse an assembly
+
+| | SolidWorks | model-crafter | SolidCraft |
+|---|---|---|---|
+| Open a STEP assembly, keep its tree | ✓ | ✓ (OpenCascade; read once, cached) | ✓ (its own reader; products become nested components) |
+| Assembly tree (FeatureManager) | ✓ | ✓ assemblies, parts, instances `<1>` `<2>` | ✓ Browser |
+| Search / filter the tree | ✓ | ✓ search + kind chips (structural, motors, screws) | ✓ `browser.find` |
+| Tree opens to a part clicked in the view | ✓ | ✓ | ✓ |
+| Rename, reorder, regroup in the tree | ✓ | — (read only) | ✓ `browser.move`, `browser.group`, `occurrence.reparent` |
+| Large assembly mode, lightweight parts | ✓ | ◐ meshes only, cached | ◐ reuses imports from a cache |
+
+## 2. Select and display
+
+| | SolidWorks | model-crafter | SolidCraft |
+|---|---|---|---|
+| One selection for tree and view; Ctrl, Shift, box | ✓ | ✓ (box: Shift + drag) | ✓ |
+| Hide / show (eye, Tab) | ✓ | ✓ eye; H, Shift + H | ✓ |
+| Isolate | ✓ | ✓ I | ✓ Ctrl + I, Exit Isolation |
+| Transparency | ✓ per component | ◐ everything not selected | ✓ `browser.opacity` per body or placement |
+| Zoom to selection / fit | ✓ F | ✓ F, double click | ✓ |
+| Heads-up view toolbar | ✓ | ✓ over the 3D view: zoom to fit or selection, view orientation, hide, show, isolate, transparency | ✓ |
+| Ribbon (CommandManager), navigators on the left, a command's options in the left pane (PropertyManager; NX: docked dialog, OK/Apply/Cancel), cue line | ✓ | ✓ the same: ribbon (Assembly, Robot, Evaluate, Export), navigators (Assembly, Robot, Axes), dialogs with OK, Apply, Cancel, a cue line | ✓ its own ribbon |
+| Selection bar with a type filter (NX) | ✓ | ✓ kind filter and search over the Assembly navigator | ◐ |
+| Colours, appearances | ✓ | ◐ by kind, by robot link | ✓ appearances, materials |
+| Display states, configurations | ✓ | ✗ | ◐ configurations (`config.*`), no display states |
+| Named views | ✓ | ✗ | ✓ `view.save`, `view.apply` |
+
+## 3. Inspect
+
+| | SolidWorks | model-crafter | SolidCraft |
+|---|---|---|---|
+| Measure | ✓ | ◐ between two axes only | ✓ `inspect.measure` |
+| Temporary axes (every cylinder's axis) | ✓ | ✓ the axis viewer: coaxial faces of several parts as one line, filtered, shown, measured | ◐ hole and round-face origins when picking |
+| Section view | ✓ | ✗ | ✓ `inspect.section` (saved sections, measured) |
+| Mass properties | ✓ | ◐ per robot link, from the meshes | ✓ exact, per body and assembly (`assembly.mass_properties`) |
+| Interference, clearance | ✓ | ✗ | ✓ `inspect.interference`, `inspect.clearance` |
+| Bill of materials | ✓ | ✗ (robot-studio's BOM check) | ✓ `assembly.bom` |
+
+## 4. Explode and motion
+
+| | SolidWorks | model-crafter | SolidCraft |
+|---|---|---|---|
+| Exploded view | ✓ steps, directions | ◐ one explosion: sub-assemblies or robot links along their joints, then parts | ✓ `explode.create`, saved |
+| Animate the explosion | ✓ | ✗ (robot-studio: GIF) | ✗ (no command for it in its list) |
+| Mates (concentric, coincident, distance…) | ✓ | — joints only | ✓ `assembly.constraint.create` (mate, flush, distance, concentric, insert, parallel, angle, tangent…) |
+| Joints, driven motion | ✓ Motion Study | ✓ robot joints (axis from a detected axis, picked faces, ±x/y/z, typed; limits, effort) | ✓ `joint.create`, `joint.as_built`, `joint.drive`, limits, dynamics |
+| Simulate the motion | ✓ Motion (physics add-in) | ✓ through robot-studio: MuJoCo, Steel, Isaac Sim | ✗ |
+
+## 5. Edit the model and the assembly
+
+| | SolidWorks | model-crafter | SolidCraft |
+|---|---|---|---|
+| Sketch, extrude, revolve, fillet, shell… | ✓ | — (Edit in SolidCraft, round trip) | ✓ parametric, with a timeline |
+| Edit an imported part's shape | ✓ (FeatureWorks, direct edit) | — | ◐ direct edits on imported solids (fillet, shell, booleans) |
+| Add, move, delete parts in the assembly | ✓ | ✓ on the STEP itself (OpenCascade on the server): Insert Part, Move / Rotate (a whole sub-assembly when all its parts are chosen), Delete Parts; Undo Edit | ✓ `component.insert_design`, `occurrence.move`, `occurrence.copy`, `component.delete` |
+| Replace a part | ✓ | ✓ Replace Part (its shape from another STEP, in its place) | ◐ `component.replace_with_link` |
+| Save the assembly as STEP | ✓ | ✓ the open STEP downloaded | ✓ `file.export_step` |
+| Edit, then carry on where you were | ✓ (one program) | ✓ an edited STEP loaded (uploaded, by path, or saved over and watched): the robot's links keep their parts (by name, volume, place; split parts too) | — |
+
+## 6. Make the robot
+
+| | SolidWorks | model-crafter | SolidCraft |
+|---|---|---|---|
+| Links from the assembly's parts | ◐ the URDF exporter add-in (sw_urdf_exporter) | ✓ from sub-assemblies, by hand, by right click; a link's parts list | ✓ one link a component |
+| Joint axes found from the geometry | ◐ the add-in's reference axes | ✓ detected axes, "joints from axes" | ◐ faces and holes picked |
+| Masses and inertia | ✓ exact | ◐ meshes (own engine) · ✓ exact (SolidCraft engine) | ✓ exact |
+| URDF export | ◐ the add-in (ROS 1 layout) | ✓ two engines; robot folder with a robotnode config | ✓ `file.export_urdf` (also MJCF, SDF) |
+| The URDF validated (Pinocchio, MuJoCo, gravity hold) | ✗ | ✓ | ✗ |
+| Opened in a simulator | ✗ | ✓ robot-studio | ✗ |
+
+## The split
+
+- **SolidWorks** is the full CAD program. Robots come out of it only through an add-in, and it does not check the URDF.
+- **SolidCraft** covers most of the CAD: browse, inspect, section, mates, explode, part and assembly editing, STEP and URDF out.
+- **model-crafter** covers what is specific to a robot from a vendor's STEP: the detected joint axes, links from sub-assemblies,
+  a validated URDF with exact or mesh masses, and the robot folder that robot-studio simulates. It does not edit geometry.
+
+So editing goes to SolidCraft and the robot goes to model-crafter: **edit the part or the assembly in SolidCraft, save it as STEP,
+open that STEP in model-crafter** (the Edit command tab: Download STEP, Edit in SolidCraft, Load Edited STEP, Open STEP…; or save
+over the open file). The robot's links are carried over to the edited file's parts.

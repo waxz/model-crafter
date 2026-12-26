@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 COLORS = {"part": (160, 175, 195), "motor": (70, 72, 82), "small": (140, 140, 140)}
-SELECTED = (245, 140, 30)
+SELECTED = (60, 140, 235)   # (the selection: blue, as SolidWorks draws it)
 
 
 # ============================================================ scan (in a process of its own)
@@ -65,6 +65,52 @@ def have_ocp() -> bool:
         return False
 
 
+def label_entry(lab) -> str:
+    """A label's entry ("0:1:1:3:2"): the same for the same file read the same way (assembly_edit finds a part's placement by it)."""
+    from OCP.TCollection import TCollection_AsciiString
+    from OCP.TDF import TDF_Tool
+
+    s = TCollection_AsciiString()
+    TDF_Tool.Entry_s(lab, s)
+    return s.ToCString()
+
+
+def xcaf_leaves(st):
+    """Every placed part of an XCAF document, in the order the scan numbers them: (its name, its assembly path, its shape where it is
+    placed, its placement: [the free shape's entry, then each component's from the top down])."""
+    from OCP.collections import Sequence_TDF_Label as TDF_LabelSequence
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TDF import TDF_Label
+    from OCP.TopLoc import TopLoc_Location
+
+    def name_of(lab) -> str:
+        n = TDataStd_Name()
+        return n.Get().ToExtString() if lab.FindAttribute(TDataStd_Name.GetID_s(), n) else ""
+
+    out = []
+
+    def walk(lab, loc, trail, chain):
+        if st.IsAssembly_s(lab):
+            comps = TDF_LabelSequence()
+            st.GetComponents_s(lab, comps)
+            nm = name_of(lab)
+            for k in range(1, comps.Length() + 1):
+                c = comps.Value(k)
+                ref = TDF_Label()
+                cl = st.GetLocation_s(c)
+                if st.GetReferredShape_s(c, ref):
+                    walk(ref, loc * cl, trail + ([nm] if nm else []), chain + [label_entry(c)])
+        else:
+            out.append((name_of(lab), " / ".join(trail), st.GetShape_s(lab).Moved(loc), chain))
+
+    free = TDF_LabelSequence()
+    st.GetFreeShapes(free)
+    for k in range(1, free.Length() + 1):
+        f = free.Value(k)
+        walk(f, TopLoc_Location(), [], [label_entry(f)])
+    return out
+
+
 def scan_ocp(path: Path, out: Path, log=print) -> dict:
     """A STEP read straight by OpenCASCADE (cadquery-ocp): the assembly tree with the parts' names, every part tessellated
     (BRepMesh, threads inside): the list AND the display meshes in one go (gmsh's meshing of a whole assembly stalled)."""
@@ -78,8 +124,6 @@ def scan_ocp(path: Path, out: Path, log=print) -> dict:
     from OCP.STEPCAFControl import STEPCAFControl_Reader
     from OCP.TCollection import TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
-    from OCP.collections import Sequence_TDF_Label as TDF_LabelSequence
-    from OCP.TDF import TDF_Label
     from OCP.TDocStd import TDocStd_Document
     from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
     from OCP.TopExp import TopExp_Explorer
@@ -103,30 +147,12 @@ def scan_ocp(path: Path, out: Path, log=print) -> dict:
         n = TDataStd_Name()
         return n.Get().ToExtString() if lab.FindAttribute(TDataStd_Name.GetID_s(), n) else ""
 
-    leaves = []  # (name, assembly path, shape placed in the assembly)
-
-    def walk(lab, loc, trail):
-        if st.IsAssembly_s(lab):
-            comps = TDF_LabelSequence()
-            st.GetComponents_s(lab, comps)
-            nm = name_of(lab)
-            for k in range(1, comps.Length() + 1):
-                c = comps.Value(k)
-                ref = TDF_Label()
-                cl = st.GetLocation_s(c)
-                if st.GetReferredShape_s(c, ref):
-                    walk(ref, loc * cl, trail + ([nm] if nm else []))
-        else:
-            sh = st.GetShape_s(lab).Moved(loc)
-            leaves.append((name_of(lab), " / ".join(trail), sh))
-
-    free = TDF_LabelSequence()
-    st.GetFreeShapes(free)
-    for k in range(1, free.Length() + 1):
-        walk(free.Value(k), TopLoc_Location(), [])
+    leaves = []  # (name, assembly path, shape placed in the assembly, its placement: the labels from the free shape down)
+    for nm, group, sh, chain in xcaf_leaves(st):
+        leaves.append((nm, group, sh, chain))
     log(f"{len(leaves)} parts in the assembly ({time.time() - t0:.0f} s)")
     arrays, parts = {}, []
-    for i, (nm, group, sh) in enumerate(leaves):
+    for i, (nm, group, sh, chain) in enumerate(leaves):
         box = Bnd_Box()
         BRepBndLib.Add_s(sh, box)
         if box.IsVoid():
@@ -183,7 +209,7 @@ def scan_ocp(path: Path, out: Path, log=print) -> dict:
         leaf = re.sub(r"\.(step|stp)$", "", nm, flags=re.I) or f"(unnamed part {i})"
         parts.append(dict(id=pid, tag=pid, name=leaf, group=group, vol_cm3=round(vol, 3), kind=_kind(leaf, vol),
                           ext_mm=[round(x1 - x0, 1), round(y1 - y0, 1), round(z1 - z0, 1)],
-                          bbox_mm=[round(x, 1) for x in (x0, y0, z0, x1, y1, z1)], tris=int(len(arrays[f"f{pid}"])), faces=fid))
+                          bbox_mm=[round(x, 1) for x in (x0, y0, z0, x1, y1, z1)], tris=int(len(arrays[f"f{pid}"])), faces=fid, path=chain))
     log(f"{len(parts)} parts tessellated ({time.time() - t0:.0f} s)")
     return _save(out, parts, arrays, str(path))
 

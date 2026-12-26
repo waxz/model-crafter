@@ -2,7 +2,7 @@
 command line (solidcraft-cli, no window): exact solids, so exact masses and inertias.
 
     cli()                                  the solidcraft-cli to use: $SOLIDCRAFT_CLI, this repository's vendor/solidcraft-cli
-                                           (python tools/get_solidcraft_cli.py), or one on PATH; None when there is none
+                                           (python tools/get_solidcraft.py --cli), or one on PATH; None when there is none
     prepare(model, log)                    the STEP read by SolidCraft once (a few minutes the first time, seconds after: its own cache),
                                            saved as a design, with every body's placement and box: <out>/solidcraft/import.*
     match(parts, bodies)                   our parts (step_parts' scan) to SolidCraft's placements, by their boxes
@@ -30,7 +30,7 @@ def cli() -> str | None:
     env = os.environ.get("SOLIDCRAFT_CLI")
     if env and Path(env).is_file():
         return env
-    repo = Path(__file__).resolve().parents[2] / "vendor" / "solidcraft-cli" / "solidcraft-cli"   # (python tools/get_solidcraft_cli.py)
+    repo = Path(__file__).resolve().parents[2] / "vendor" / "solidcraft-cli" / "solidcraft-cli"   # (python tools/get_solidcraft.py --cli)
     if repo.is_file():
         return str(repo)
     return shutil.which("solidcraft-cli")
@@ -40,7 +40,7 @@ def run(commands: list[dict], work: Path, log=print, in_design: Path | None = No
     """The commands run by solidcraft-cli; their results. A failing step stops it: the error is raised with the step named."""
     exe = cli()
     if not exe:
-        raise RuntimeError("SolidCraft's command line is not installed: python tools/get_solidcraft_cli.py")
+        raise RuntimeError("SolidCraft's command line is not installed: python tools/get_solidcraft.py --cli")
     work.mkdir(parents=True, exist_ok=True)
     sf, out = work / "script.json", work / "results.json"
     sf.write_text(json.dumps({"commands": commands}, indent=1), encoding="utf-8")

@@ -42,10 +42,23 @@ def new_link(k: int, name: str | None = None) -> dict:
             "parent": None, "joint": None if k == 0 else new_joint(k)}
 
 
-def sub_of(group: str) -> str:
-    """A part's sub-assembly: the second level of its assembly path ("(top)": a part loose at the top)."""
+def sub_of(group: str, depth: int = 1) -> str:
+    """A part's sub-assembly: the level of its assembly path under the ones every part shares (`depth`: how many they share,
+    1 for most files: the file's own top assembly; a file written again by SolidCraft wraps it in one more, "import")."""
     s = [x.strip() for x in (group or "").split("/") if x.strip()]
-    return s[1] if len(s) > 1 else "(top)"
+    return s[depth] if len(s) > depth else "(top)"
+
+
+def shared_depth(parts: list[dict]) -> int:
+    """How many leading levels of the assembly path every part (in an assembly) shares; at least 1."""
+    paths = [[x.strip() for x in (p.get("group") or "").split("/") if x.strip()] for p in parts]
+    paths = [q for q in paths if len(q) > 1] or paths
+    if not paths:
+        return 1
+    n = 0
+    while all(len(q) > n for q in paths) and len({q[n] for q in paths}) == 1:
+        n += 1
+    return max(1, n)
 
 
 def clean_name(s, default="link") -> str:
@@ -61,6 +74,7 @@ class Model:
         stem = re.sub(r"[^\w\-.]", "_", self.step.stem)[:60]
         self.cache = self.out / "cache" / f"{stem}-{int(self.step.stat().st_mtime)}"
         self.info: dict | None = None
+        self.remap_report: dict | None = None
         self.parts: list[dict] = []
         self.spec: dict = {"name": clean_name(self.step.stem.split("_v")[0].lower(), "robot"), "origin_mm": [0.0, 0.0, 0.0], "links": [new_link(0)]}
         self._axes_faces = None
@@ -86,6 +100,14 @@ class Model:
             log(f"reading the parts of {self.step.name} (a big assembly: a minute or two)")
             self._run(["scan", str(self.step), str(self.cache)], log)
         info = json.loads(pj.read_text(encoding="utf-8"))
+        from model_crafter.step_parts import have_ocp
+        if info["parts"] and any("path" not in q for q in info["parts"]) and have_ocp():   # (an older scan: no placements to edit by)
+            log("reading the parts again: the assembly edits need each part's placement (once)")
+            for f in (pj, mz, self.cache / "cylinders.json"):
+                if f.exists():
+                    f.unlink()
+            self._run(["scan", str(self.step), str(self.cache)], log)
+            info = json.loads(pj.read_text(encoding="utf-8"))
         meshed = set(int(k[1:]) for k in np.load(mz).files if k[0] == "v") if mz.is_file() else set()
         todo = [p["id"] for p in info["parts"] if p["id"] not in meshed]
         if todo and not (mz.is_file() and len(meshed) >= len(info["parts"]) * 0.98):
@@ -99,6 +121,8 @@ class Model:
             self.load_spec(self.spec_from)
             self.save_spec()
         self.load_spec()
+        if self.spec_file.is_file():   # (the parts' identity written, so an edited file's parts are found again)
+            self.save_spec()
         log(f"{len(self.parts)} parts, {len(self.meshed)} meshed")
 
     def part(self, pid: int) -> dict | None:
@@ -129,21 +153,59 @@ class Model:
             return
         s = json.loads(f.read_text(encoding="utf-8"))
         valid = {p["id"] for p in self.parts}
+        refs = {int(k): v for k, v in (s.get("refs") or {}).items()}
+        src = s.get("source") or {}
+        moved = None
+        if refs and src.get("stamp") and src.get("stamp") != self.cache.name:   # another file, or the file edited: the parts found again
+            moved, lost = remap_parts(refs, self.parts)
+            self.remap_report = {"from": src.get("file"), "kept": len(moved), "lost": [refs[i]["name"] for i in lost],
+                                 "renumbered": sum(1 for a, b in moved.items() if b != [a]), "split": sum(1 for b in moved.values() if len(b) > 1)}
         links = []
         for k, L in enumerate(s.get("links") or []):
             J = L.get("joint")
             if L.get("parent") and not J:
                 J = new_joint(k)
-            links.append({"name": clean_name(L.get("name")), "parts": [int(i) for i in L.get("parts") or [] if int(i) in valid],
+            ids = [j for i in L.get("parts") or [] if int(i) in moved for j in moved[int(i)]] if moved is not None else [int(i) for i in L.get("parts") or []]
+            links.append({"name": clean_name(L.get("name")), "parts": [i for i in ids if i in valid],
                           "material": L.get("material") or "aluminium 6061-T6", "mass_kg": L.get("mass_kg") or None,
                           "parent": L.get("parent") or None, "joint": ({**new_joint(k), **J} if L.get("parent") else None)})
         if links:
             self.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links}
+            if moved is not None:
+                self.save_spec()
 
     def save_spec(self) -> None:
         self.out.mkdir(parents=True, exist_ok=True)
         tmp = self.spec_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.spec, indent=1), encoding="utf-8")
+        used = {i for L in self.spec["links"] for i in L["parts"]}
+        out = {**self.spec, "source": {"file": str(self.step), "stamp": self.cache.name},   # the parts' identity: an edited file's are found again
+               "refs": {str(p["id"]): {"name": p["name"], "vol_cm3": p["vol_cm3"], "bbox_mm": p["bbox_mm"]} for p in self.parts if p["id"] in used}}
+        tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
+        tmp.replace(self.spec_file)
+
+    def save_spec_after_edit(self, deleted: list[int], moved: dict) -> None:
+        """Before an edited file is opened: the deleted parts out of their links, and the robot's record of the parts written with
+        the moved ones where the edit put them (their meshes moved by the edit's matrices: exact boxes), still marked as of this
+        file: the edited file's parts are then found again by name, volume and place."""
+        gone = set(int(i) for i in deleted)
+        for L in self.spec["links"]:
+            L["parts"] = [i for i in L["parts"] if i not in gone]
+        used = {i for L in self.spec["links"] for i in L["parts"]}
+        z = self.meshes()
+        refs = {}
+        for q in self.parts:
+            if q["id"] not in used:
+                continue
+            bb = q["bbox_mm"]
+            M = moved.get(str(q["id"])) or moved.get(q["id"])
+            if M is not None and f"v{q['id']}" in z.files:
+                v = z[f"v{q['id']}"].astype(float) * 1e3
+                w = v @ np.asarray(M, float)[:3, :3].T + np.asarray(M, float)[:3, 3]
+                bb = [round(float(x), 1) for x in (*w.min(0), *w.max(0))]
+            refs[str(q["id"])] = {"name": q["name"], "vol_cm3": q["vol_cm3"], "bbox_mm": bb}
+        out = {**self.spec, "source": {"file": str(self.step), "stamp": self.cache.name}, "refs": refs}
+        tmp = self.spec_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
         tmp.replace(self.spec_file)
 
     def link_volume_cm3(self, L: dict) -> float:
@@ -158,9 +220,9 @@ class Model:
 def links_from_subs(model: Model, skip_small: bool = True) -> list[dict]:
     """One link a sub-assembly, in the file's order, each on the one before (an arm's chain); the base: a sub-assembly called so,
     else the first. The parts loose at the top level stay in no link."""
-    subs = []
+    subs, depth = [], shared_depth(model.parts)
     for p in model.parts:
-        s = sub_of(p.get("group", ""))
+        s = sub_of(p.get("group", ""), depth)
         if s != "(top)" and s not in subs:
             subs.append(s)
     if not subs:
@@ -176,7 +238,7 @@ def links_from_subs(model: Model, skip_small: bool = True) -> list[dict]:
             n += "_"
         used.add(n)
         L = new_link(k, n)
-        L["parts"] = [p["id"] for p in model.parts if sub_of(p.get("group", "")) == s and (not skip_small or p.get("kind") != "small")]
+        L["parts"] = [p["id"] for p in model.parts if sub_of(p.get("group", ""), depth) == s and (not skip_small or p.get("kind") != "small")]
         if k:
             L["parent"] = links[-1]["name"]
         links.append(L)
@@ -211,3 +273,44 @@ def auto_joints(model: Model, axes: list[dict]) -> list[str]:
         L["joint"]["origin_mm"] = [float(x) for x in a["origin_mm"]]
         said.append(f"{L['joint']['name']}: Ø {a['diameters_mm'][-1]} mm along {a['along'] or a['axis']} through {a['origin_mm']}")
     return said
+
+
+def remap_parts(refs: dict[int, dict], parts: list[dict]) -> tuple[dict[int, list[int]], list[int]]:
+    """The parts of an edited (or re-exported) file found again: {old id: [new ids]}, and the old ids not found.
+    One to one first: the same name, volume within 1 % and the box's middle within 5 % of the part's size (2 mm at least), the
+    nearest; else a renamed part: volume within 0.5 % and its middle within 2 mm. Then a part split into several (a writer that puts
+    each solid of a part apart, often under a generic name): the parts left inside its box whose volumes add up to its own (2 %).
+    Largest parts first, each new part taken once."""
+    moved, lost, taken = {}, [], set()
+    mid = lambda bb: (np.asarray(bb[:3], float) + np.asarray(bb[3:], float)) / 2   # noqa: E731
+    cand = [(q, mid(q["bbox_mm"])) for q in parts]
+    order = sorted(refs.items(), key=lambda kv: -kv[1].get("vol_cm3", 0))
+    for old, r in order:
+        bb = np.asarray(r["bbox_mm"], float)
+        size, c0, v0 = float(np.max(bb[3:] - bb[:3])), mid(bb), float(r.get("vol_cm3", 0))
+        best = None
+        for q, c in cand:
+            if q["id"] in taken:
+                continue
+            d = float(np.linalg.norm(c - c0))
+            dv = abs(q["vol_cm3"] - v0) / max(v0, 1e-9)
+            named = q["name"] == r["name"]
+            if (named and dv <= 0.01 and d <= max(2.0, 0.05 * size)) or (dv <= 0.005 and d <= 2.0):
+                if best is None or (named and not best[2]) or (named == best[2] and d < best[1]):
+                    best = (q["id"], d, named)
+        if best is not None:
+            moved[old] = [best[0]]
+            taken.add(best[0])
+    for old, r in order:   # split parts
+        if old in moved:
+            continue
+        bb = np.asarray(r["bbox_mm"], float)
+        v0, tol = float(r.get("vol_cm3", 0)), 1.0
+        inside = [q for q, c in cand if q["id"] not in taken and np.all(np.asarray(q["bbox_mm"][:3]) >= bb[:3] - tol)
+                  and np.all(np.asarray(q["bbox_mm"][3:]) <= bb[3:] + tol)]
+        if inside and v0 > 0 and abs(sum(q["vol_cm3"] for q in inside) - v0) / v0 <= 0.02:
+            moved[old] = [q["id"] for q in inside]
+            taken.update(moved[old])
+        else:
+            lost.append(old)
+    return moved, lost

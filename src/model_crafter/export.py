@@ -47,7 +47,7 @@ def engine_for(choice: str) -> str:
     if choice == "auto":
         return "solidcraft" if solidcraft.cli() else "own"
     if choice == "solidcraft" and not solidcraft.cli():
-        raise RuntimeError("SolidCraft's command line is not installed (python tools/get_solidcraft_cli.py): choose the own engine")
+        raise RuntimeError("SolidCraft's command line is not installed (python tools/get_solidcraft.py --cli): choose the own engine")
     if choice not in ("solidcraft", "own"):
         raise ValueError("engine: auto | solidcraft | own")
     return choice
