@@ -1,6 +1,6 @@
 // model-crafter's page, laid out as SolidWorks and NX are:
-//   ribbon (commands by task) · navigators on the left (Assembly: the parts; Robot: links and joints in their chain; Axes: the
-//   detected bores and shafts) · the active command's dialog above them (OK, Apply, Cancel: Cancel undoes it) · the 3D view with
+//   ribbon (commands by task) · navigators on the left (Assembly: the parts, each with the detected bores and shafts under it;
+//   Robot: links and joints in their chain) · the active command's dialog above them (OK, Apply, Cancel: Cancel undoes it) · the 3D view with
 //   its heads-up toolbar (view commands only) · a cue line (what to do next) and a status bar.
 // The server owns the 3D view (selection, shown parts, picks: events "view", "picked"); this page owns the robot (S.spec, sent
 // whole to /api/spec).
@@ -29,7 +29,7 @@ const rgb = (k) => `rgb(${LINK_RGB[k % LINK_RGB.length].join(",")})`;
 const KIND = { part: ["◧", "part"], motor: ["⚙", "motor (a solid block)"], small: ["⊙", "screw, nut, pin"] };
 const PRINCIPAL = { "+x": [1, 0, 0], "-x": [-1, 0, 0], "+y": [0, 1, 0], "-y": [0, -1, 0], "+z": [0, 0, 1], "-z": [0, 0, -1] };
 
-const S = { axMode: "sel", parts: [], byId: new Map(), spec: null, mats: {}, sel: [], shown: [], mode: null, open: new Set(), q: "", kind: "all", last: null, flat: [],
+const S = { axOpen: new Set(), axShut: new Set(), partAx: new Map(), parts: [], byId: new Map(), spec: null, mats: {}, sel: [], shown: [], mode: null, open: new Set(), q: "", kind: "all", last: null, flat: [],
   axes: [], axActive: [], axAll: false, openLink: 1, loaded: false, nav: "assembly", dlg: null, job: null, skipSmall: true };
 
 async function api(path, body) {
@@ -55,7 +55,7 @@ async function load() {
   if (st.job && (st.job.state === "done" || st.job.state === "failed")) S.job = st.job;
   if (S.job && S.job.state === "done" && !S.jobSig) S.jobSig = specSig();   // (an export from before this page: taken as current)
   vw.api("/api/edits").then((r) => { S.nedits = (r.edits || []).length; renderFlow(); }).catch(() => {});
-  renderTree(); renderRobotNav(); loadAxes(); status();
+  renderTree(); renderRobotNav(); loadAxes(); loadColours(); status();
   if (S.dlg) renderDialog();
   const nx = S.next;
   cue(nx ? `Next: ${nx.t} — ${nx.hint || nx.d}. (The workflow bar: a click on a step opens what it needs.)` : "The robot is built and checked: open it in robot-studio.");
@@ -76,15 +76,47 @@ function sharedDepth() {   // the levels every part shares (1: the file's top as
 }
 const openKeys = () => [...new Set(S.parts.flatMap((p) => segs(p).slice(0, S.depth).map((_, i, a) => a.slice(0, i + 1).join(" / "))))];   // (the shared levels, open)
 const subOf = (p) => segs(p)[S.depth] || "(top)";
-const linkOf = (id) => (S.spec ? S.spec.links.findIndex((L) => L.parts.includes(id)) : -1);
-const kindOk = (p) => S.kind === "all" || (S.kind === "nosmall" ? p.kind !== "small" : (p.kind || "part") === S.kind);
+// ---- colours: a part's as the URDF will have it (bound to it, else the STEP's, else its link's, else grey); its faces keep the STEP's
+const DEFAULT_HEX = "#b4b9c3";
+function partHex(id) {
+  const b = S.spec && S.spec.colors && S.spec.colors[id];
+  if (b) return b;
+  const st = S.colors && S.colors.parts && S.colors.parts[id];
+  if (st) return st;
+  const k = linkOf(id);
+  return (k >= 0 && S.spec.links[k].color) || DEFAULT_HEX;
+}
+function pickColour(start, done) {   // the browser's colour chooser, opened from a click
+  const inp = h("input", { type: "color", value: start || DEFAULT_HEX, style: "position:fixed;left:-100px;top:0" });
+  document.body.append(inp);
+  inp.addEventListener("change", () => { done(inp.value); inp.remove(); });
+  inp.addEventListener("blur", () => setTimeout(() => inp.remove(), 300));
+  inp.click();
+}
+function bindColour(ids, hex) {
+  S.spec.colors = S.spec.colors || {};
+  for (const i of ids) { if (hex) S.spec.colors[i] = hex; else delete S.spec.colors[i]; }
+  saveSpec(); renderTree();
+  cue(hex ? `${ids.length} part${ids.length > 1 ? "s" : ""} coloured ${hex} (in the URDF; Robot → Part Colours shows them).` : `${ids.length} part${ids.length > 1 ? "s" : ""} back to the STEP's colour.`);
+}
+async function loadColours() { try { S.colors = await vw.api("/api/colors", {}); } catch (e) { S.colors = null; } renderTree(); }
+function linkMap() {   // {part id: link index}, made again when the robot changes
+  const sig = S.spec ? S.spec.links.map((L) => L.parts.length + L.name).join("|") + S.spec.links.reduce((a, L) => a + L.parts.reduce((x, i) => x + i, 0), 0) : "";
+  if (S.lmSig !== sig) { S.lmSig = sig; S.lm = new Map(); (S.spec ? S.spec.links : []).forEach((L, k) => L.parts.forEach((i) => S.lm.set(i, k))); }
+  return S.lm;
+}
+const linkOf = (id) => { const k = linkMap().get(id); return k === undefined ? -1 : k; };
+const kindOk = (p) => S.kind === "all" || (S.kind === "unbound" ? linkOf(p.id) < 0 : S.kind === "nosmall" ? p.kind !== "small" : (p.kind || "part") === S.kind);
 const visible = (p) => kindOk(p) && (!S.q || (p.name + " " + p.group).toLowerCase().includes(S.q));
 function status() { renderFlow(); if (S.spec) $("st-robot").textContent = `robot ${S.spec.name}: ${S.spec.links.length} links, ${S.spec.links.filter((L) => L.parent).length} joints`; }
 
 // ================================================================ the 3D view
 function viewSync(v) {
-  S.sel = v.selected || []; S.shown = v.shown || []; S.mode = v.mode;
+  S.sel = v.selected || []; S.shown = v.shown || []; S.mode = v.mode; S.isolated = !!v.isolated; S.exploded = !!v.exploded;
   $("see").checked = !!v.see_through;
+  $("isobtn").classList.toggle("on", S.isolated); $("isobtn").textContent = S.isolated ? "◉ Exit Isolation" : "◉ Isolate";
+  $("isobar").hidden = !S.isolated; $("isosay").textContent = `Isolated: ${S.shown.length} of ${S.parts.length} parts shown`;
+  $("exbar").hidden = !S.exploded || (S.dlg && S.dlg.kind === "explode"); $("exbtn").classList.toggle("on", S.exploded);
   const c = $("selchip");
   c.className = "mc-chip" + (S.sel.length ? " on" : "");
   put(c, S.sel.length ? `${S.sel.length} selected` : "nothing selected", S.sel.length ? h("span", { class: "x", title: "select nothing (Esc)", onclick: () => select([]) }, "×") : null);
@@ -92,12 +124,15 @@ function viewSync(v) {
 async function view(op, extra = {}) { const r = await api("/api/view", { op, ...extra }); viewSync(r); renderAll(); return r; }
 const select = (ids, mode = "set") => view("select", { ids, mode });
 const isolate = (ids) => view("isolate", { ids });
+const exitIsolate = () => view("exit_isolate");
+function toggleIsolate() { if (S.isolated) exitIsolate(); else if (S.sel.length) isolate(S.sel); else cue("Select parts first: Isolate shows only them (with their axes); Exit Isolation shows the rest again."); }
+const cam = (op, extra = {}) => api("/api/camera", { op, ...extra });
 const hide = (ids) => view("hide", { ids });
 const showMore = (ids) => view("add", { ids });
 const showAll = () => view("show", { ids: S.parts.filter(visible).map((p) => p.id), frame: true });
 const zoom = (ids) => view("zoom", { ids });
 const arrowsSync = () => api("/api/view", { op: "arrows", mode: S.arrows, open_link: S.openLink });
-function renderAll() { renderTree(); renderProps(); if (S.nav === "axes") renderAxes(); if (S.nav === "robot") renderRobotNav(); if (S.dlg && ["link", "measure", "joint", "adelete", "amove", "areplace"].includes(S.dlg.kind)) renderDialog(); }
+function renderAll() { renderTree(); renderProps(); if (S.nav === "robot") renderRobotNav(); if (S.dlg && ["link", "measure", "joint", "adelete", "amove", "areplace"].includes(S.dlg.kind)) renderDialog(); }
 
 // ================================================================ the Assembly navigator
 function buildTree() {
@@ -112,21 +147,41 @@ function buildTree() {
   return root;
 }
 function renderTree() {
-  const el = $("tree"); if (!el || !S.loaded) return;
+  const el = $("tree"); if (!el || !S.loaded) { renderAsmCard(); return; }
   const keep = el.scrollTop, root = S.root || (S.root = buildTree());
   const vis = new Set(S.parts.filter(visible).map((p) => p.id)), shown = new Set(S.shown), sel = new Set(S.sel);
   const state = (ids, set) => { const n = ids.filter((i) => set.has(i)).length; return n === 0 ? "off" : n === ids.length ? "on" : "some"; };
   const eye = (ids) => { const s = state(ids, shown); return h("span", { class: "eye " + s, title: s === "off" ? "show" : "hide", onclick: (e) => { e.stopPropagation(); (s === "off" ? showMore : hide)(ids); } }, s === "off" ? "◌" : s === "some" ? "◐" : "●"); };
   const rows = []; S.flat = [];
+  const axOn = $("axtree").checked, act = new Set(S.axActive), few = S.sel.length <= 4;
   const part = (p, d) => {
     S.flat.push(p.id);
     const k = linkOf(p.id), [ic, kt] = KIND[p.kind] || KIND.part;
-    rows.push(h("div", { class: `mc-row${sel.has(p.id) ? " sel" : ""}${p.meshed ? "" : " unmeshed"}`, style: `--d:${d}`, "data-id": p.id,
+    const axs = axOn ? S.partAx.get(p.id) || [] : [], axOpen = axs.length && (S.axOpen.has(p.id) || (few && sel.has(p.id) && !S.axShut.has(p.id)));
+    rows.push(h("div", { class: `mc-row${sel.has(p.id) ? " sel" : ""}${p.meshed ? "" : " unmeshed"}${k >= 0 ? " bound" : ""}`, style: `--d:${d}${k >= 0 ? `;--c:${rgb(k)}` : ""}`, "data-id": p.id,
       title: `${p.name} · ${kt} · ${fmt(p.vol_cm3, 2)} cm³ · ${p.ext_mm.map(Math.round).join(" × ")} mm`,
       onclick: (e) => clickPart(e, p.id), ondblclick: () => zoom([p.id]), oncontextmenu: (e) => partMenu(e, [p.id], label(p)) },
-      h("span", { class: "car" }), p.meshed ? eye([p.id]) : h("span", { class: "eye off" }, "·"), h("span", { class: "ic " + p.kind }, ic), h("span", { class: "nm" }, label(p)),
-      k >= 0 ? h("span", { class: "tag", style: `--c:${rgb(k)}` }, S.spec.links[k].name) : null,
+      axs.length ? h("span", { class: "car", title: axOpen ? "hide its axes" : "its bores and shafts", onclick: (e) => { e.stopPropagation(); axToggle(p.id, axOpen); } }, axOpen ? "▾" : "▸") : h("span", { class: "car" }),
+      p.meshed ? eye([p.id]) : h("span", { class: "eye off" }, "·"), h("span", { class: "ic " + p.kind }, ic),
+      h("span", { class: "sw" + (S.spec && S.spec.colors && S.spec.colors[p.id] ? " bound" : ""), style: `background:${partHex(p.id)}`,
+        title: `${partHex(p.id)}: ${S.spec && S.spec.colors && S.spec.colors[p.id] ? "bound to this part" : S.colors && S.colors.parts && S.colors.parts[p.id] ? "the STEP's" : "its link's or the default"}${S.colors && S.colors.faces && S.colors.faces[p.id] ? ` · ${S.colors.faces[p.id]} faces of other colours (the STEP's)` : ""} · click: choose a colour`,
+        onclick: (e) => { e.stopPropagation(); const ids = S.sel.includes(p.id) ? S.sel : [p.id]; pickColour(partHex(p.id), (hx) => bindColour(ids, hx)); } }),
+      h("span", { class: "nm" }, label(p)),
+      k >= 0 ? h("span", { class: "tag jump", style: `--c:${rgb(k)}`, title: `in link ${S.spec.links[k].name}: click to open it in the Robot navigator`, onclick: (e) => { e.stopPropagation(); goLink(k); } }, `${S.spec.links[k].name} →`)
+        : S.spec && S.spec.links.length > 1 ? h("span", { class: "mark unb" + (p.kind === "small" ? " small" : ""), title: p.kind === "small" ? "a screw or nut in no link: left out of the URDF (it moves with its assembly's link here)" : "in no link: it will not be in the URDF (right click → Add to …)" }, p.kind === "small" ? "○" : "⚠") : null,
+      axs.length ? h("span", { class: "axn", title: `${axs.length} axes (bores, shafts)` }, `⌀${axs.length}`) : null,
       h("span", { class: "meta" }, p.vol_cm3 >= 1 ? `${fmt(p.vol_cm3)} cm³` : `${fmt(p.vol_cm3 * 1000, 0)} mm³`)));
+    if (axOpen) for (const g of axGroups(axs)) {
+      const a = g[0], n = g.length, others = a.parts.filter((i) => i !== p.id);
+      const names = others.slice(0, 2).map((i) => label(S.byId.get(i) || { name: i })).join(", ") + (others.length > 2 ? ` +${others.length - 2}` : "");
+      rows.push(h("div", { class: "mc-row axr" + (g.some((x) => act.has(x.i)) ? " sel" : ""), style: `--d:${d + 1}`,
+        title: `${axDia(a)} mm · along ${axDir(a)} · through (${a.origin_mm.join(", ")}) mm · ${a.faces.length} faces${others.length ? ` · shared with ${others.length} parts` : ""}\nclick: draw it · Ctrl: two to measure · double click: zoom to its parts · right click: use it for a joint`,
+        onclick: (e) => axClick(e, a.i), ondblclick: () => zoom(a.parts), oncontextmenu: (e) => axMenu(e, a) },
+        h("span", { class: "car" }), h("span", { class: "ic ax" }, "⌀"), h("span", { class: "dia" }, axDia(a)), h("span", { class: "dir" }, axDir(a)),
+        n > 1 ? h("span", { class: "tag", style: "--c:#64748b", title: `${n} axes alike (holes of a pattern)` }, `×${n}`) : null,
+        h("span", { class: "nm vw-hint" }, others.length ? `with ${names}` : "its own"),
+        ...jointsOn(a).map((j) => h("span", { class: "tag", style: "--c:#e0612b" }, j))));
+    }
   };
   const walk = (n) => {
     for (const c of n.kids.values()) {
@@ -135,14 +190,52 @@ function renderTree() {
       rows.push(h("div", { class: `mc-row asm ${s === "on" ? "sel" : s === "some" ? "half" : ""}`, style: `--d:${c.d}`,
         onclick: (e) => select(ids, e.ctrlKey || e.metaKey ? "toggle" : e.shiftKey ? "add" : "set"), ondblclick: () => zoom(ids), oncontextmenu: (e) => partMenu(e, ids, c.name) },
         h("span", { class: "car", onclick: (e) => { e.stopPropagation(); S.open.has(c.key) ? S.open.delete(c.key) : S.open.add(c.key); renderTree(); } }, open ? "▾" : "▸"),
-        eye(ids), h("span", { class: "ic asm" }, "▤"), h("span", { class: "nm" }, c.name), h("span", { class: "meta" }, ids.length)));
+        eye(ids), h("span", { class: "ic asm" }, "▤"), h("span", { class: "nm" }, c.name), ...asmBinding(ids), h("span", { class: "meta" }, ids.length)));
       if (open) { walk(c); for (const id of c.parts) if (vis.has(id)) part(S.byId.get(id), c.d + 1); }
     }
   };
   for (const id of root.parts) if (vis.has(id)) part(S.byId.get(id), 0);
   walk(root);
   put(el, rows); el.scrollTop = keep;
-  renderProps();
+  renderProps(); renderAsmCard(); axLines();
+}
+function asmBinding(ids) {   // an assembly's links: its link's tag (all its parts in one), or how many links; its structural parts in none
+  if (!S.spec || S.spec.links.length < 2) return [];
+  const ks = new Map(); let unb = 0;
+  for (const i of ids) { const k = linkOf(i); if (k >= 0) ks.set(k, (ks.get(k) || 0) + 1); else if ((S.byId.get(i) || {}).kind !== "small") unb++; }
+  const out = [];
+  if (ks.size === 1) { const [k] = ks.keys(); out.push(h("span", { class: "tag jump", style: `--c:${rgb(k)}`, title: `in link ${S.spec.links[k].name}: click to open it`, onclick: (e) => { e.stopPropagation(); goLink(k); } }, `${S.spec.links[k].name} →`)); }
+  else if (ks.size > 1) out.push(h("span", { class: "tag", style: "--c:#7b8794", title: [...ks].map(([k, n]) => `${S.spec.links[k].name}: ${n}`).join(" · ") }, `${ks.size} links`));
+  if (unb) out.push(h("span", { class: "unbn", title: `${unb} structural parts in no link` }, `⚠${unb}`));
+  return out;
+}
+function goLink(k) {   // from a part to its link in the Robot navigator
+  nav("robot"); chooseLink(k);
+  const row = document.querySelector(`#robotnav [data-link="${k}"]`); if (row) row.scrollIntoView({ block: "nearest" });
+}
+// ---- the Assembly navigator's status card: how much of the assembly the robot holds, what is left out
+function renderAsmCard() {
+  const el = $("asmcard"); if (!el) return;
+  if (!S.loaded) { put(el, h("div", { class: "vw-hint" }, "reading the assembly…")); return; }
+  const links = S.spec ? S.spec.links : [], lm = linkMap();
+  const P = S.parts, big = P.filter((p) => p.kind !== "small"), small = P.filter((p) => p.kind === "small");
+  const bigIn = big.filter((p) => lm.has(p.id)).length, smallIn = small.filter((p) => lm.has(p.id)).length;
+  const unb = big.filter((p) => !lm.has(p.id)), unbS = small.filter((p) => !lm.has(p.id));
+  const robot = links.length > 1;
+  const pct = (n, of) => (of ? Math.round((100 * n) / of) : 0);
+  const stat = (cls, n, t, go) => h("div", { class: "stat " + cls }, h("span", { class: "n" }, n), h("span", {}, t), go || null);
+  put(el, h("div", { class: "ch" }, h("b", {}, "Assembly"), h("span", { class: "meta" }, `${P.length} parts · ${S.axes.length} axes in ${S.partAx.size} parts`)),
+    robot ? h("div", { class: "bar", title: `${bigIn} of ${big.length} structural parts in links` }, h("span", { style: `width:${pct(bigIn, big.length)}%;background:#3a9a5b` }), h("span", { style: `width:${100 - pct(bigIn, big.length)}%;background:#f0b44c` })) : null,
+    robot ? stat(unb.length ? "warn" : "ok", `${bigIn}/${big.length}`, `structural parts in ${links.length} links${unb.length ? "" : " ✓"}`, h("button", { class: "vw-btn small go", onclick: () => nav("robot"), title: "the Robot navigator" }, "Robot →"))
+      : stat("warn", "–", "no robot yet: Robot → Links from Sub-assemblies", h("button", { class: "vw-btn small go", onclick: () => ribbon("robot") }, "Robot ▸")),
+    robot && unb.length ? stat("bad", unb.length, `⚠ structural part${unb.length > 1 ? "s" : ""} in no link: not in the URDF`,
+      h("span", { class: "go" }, h("button", { class: "vw-btn small", onclick: () => { select(unb.map((p) => p.id)); cue(`${unb.length} parts in no link selected: right click → Add to a link, or New Link.`); } }, "Select"),
+        " ", h("button", { class: "vw-btn small" + (S.kind === "unbound" ? " primary" : ""), onclick: () => { S.kind = S.kind === "unbound" ? "all" : "unbound"; $("kindfilter").value = S.kind; renderTree(); } }, S.kind === "unbound" ? "List all" : "List them"))) : null,
+    robot ? stat(unbS.length ? "" : "ok", `${smallIn}/${small.length}`, `screws and nuts in links${unbS.length ? ` (${unbS.length} left out: their mass not counted)` : " ✓"}`) : null);
+}
+function axToggle(id, open) {
+  if (open) { S.axOpen.delete(id); S.axShut.add(id); } else { S.axOpen.add(id); S.axShut.delete(id); }
+  renderTree();
 }
 function clickPart(e, id) {
   if (e.shiftKey && S.last != null && S.flat.includes(S.last)) {
@@ -157,7 +250,8 @@ function reveal(id) {
   renderTree();
   const row = document.querySelector(`#tree .mc-row[data-id="${id}"]`); if (row) row.scrollIntoView({ block: "nearest" });
 }
-function renderProps() {
+function renderProps() { if (S.dlg && FULL.has(S.dlg.kind)) { $("props").hidden = true; return; } renderPropsOnly(); }
+function renderPropsOnly() {
   const el = $("props"); if (!el) return;
   const P = S.sel.map((i) => S.byId.get(i)).filter(Boolean), rho = (S.mats["aluminium 6061-T6"] || 2700) / 1000;
   if (!P.length) { put(el); el.hidden = true; return; }
@@ -189,20 +283,36 @@ function partMenu(e, ids, title) {
   const links = S.spec ? S.spec.links : [];
   openMenu(e, h("div", { class: "t" }, `${title}${ids.length > 1 ? ` (${ids.length} parts)` : ""}`),
     item("Isolate", () => isolate(ids)), item("Hide", () => hide(ids)), item("Show", () => showMore(ids)), item("Zoom to", () => zoom(ids)),
-    item("Their axes", () => { axMode("sel"); nav("axes"); }),
-    item("Isolate with their axes", () => { axMode("sel"); nav("axes"); isolate(ids); }),
+    item("Show their axes", () => { $("axtree").checked = true; nav("assembly"); for (const i of ids) { S.axOpen.add(i); S.axShut.delete(i); } renderTree(); }),
+    item("Isolate with their axes", () => { $("axtree").checked = true; nav("assembly"); for (const i of ids) { S.axOpen.add(i); S.axShut.delete(i); } isolate(ids); }),
+    h("div", { class: "t" }, "Colour (in the URDF)"), item("Colour…", () => pickColour(partHex(ids[0]), (hx) => bindColour(ids, hx))),
+    ids.some((i) => S.spec && S.spec.colors && S.spec.colors[i]) ? item("Back to the STEP's colour", () => bindColour(ids, null)) : null,
     h("div", { class: "t" }, "Robot"), item("New link of these parts…", () => newLink(ids)),
     ...links.map((L, k) => item(`Add to ${L.name}`, () => takeInto(k, ids))), item("Take out of its link", () => dropParts(ids)));
 }
 document.addEventListener("click", (e) => { if (!e.target.closest("#mc-menu")) closeMenu(); });
 
+// ================================================================ the left panel: one thing at a time
+// a command that is a panel of its own (the joint panel, the exploded view, Create URDF...) takes the whole left side; one that
+// works on a selection (a link, a joint, delete, move...) keeps the navigator under it; no command: the navigator with its card
+const FULL = new Set(["joints", "explode", "mass", "urdf", "studio", "edit", "open", "ainsert"]);
+function layout() {
+  const d = S.dlg, full = !!d && FULL.has(d.kind), asm = S.nav === "assembly";
+  $("dialog").hidden = !d; $("dialog").classList.toggle("full", full);
+  $("selbar").hidden = $("axbar").hidden = full || !asm;
+  $("asmcard").hidden = !!d || !asm;
+  $("linkcard").hidden = !!d || S.nav !== "robot";
+  for (const p of document.querySelectorAll(".nv[data-pane]")) p.hidden = full || p.dataset.pane !== S.nav;
+  if (full) $("props").hidden = true; else renderPropsOnly();
+}
 // ================================================================ navigators
 function nav(name) {
+  if (S.dlg && FULL.has(S.dlg.kind)) closeDialog(true);   // (a navigator tab while a whole-panel command is open: back to the navigator)
   S.nav = name;
   for (const b of document.querySelectorAll("#navbar [data-nav]")) b.classList.toggle("on", b.dataset.nav === name);
   for (const p of document.querySelectorAll(".nv[data-pane]")) p.hidden = p.dataset.pane !== name;
-  $("selbar").hidden = name !== "assembly";
-  if (name === "assembly") renderTree(); else if (name === "robot") renderRobotNav(); else renderAxes();
+  layout();
+  if (name === "assembly") renderTree(); else renderRobotNav();
   axLines();
 }
 
@@ -215,7 +325,7 @@ function renderRobotNav() {
   const linkRow = (k, d) => {
     const L = links[k], on = k === S.openLink && !(S.dlg && S.dlg.kind === "joint");
     const mass = L.mass_kg ? `${L.mass_kg} kg` : `${fmt(L.parts.reduce((a, i) => a + ((S.byId.get(i) || {}).vol_cm3 || 0), 0) * (S.mats[L.material] || 2700) * 1e-6, 3)} kg`;
-    rows.push(h("div", { class: "mc-row" + (on ? " sel" : ""), style: `--d:${d}`, title: "click: its parts selected · double click: edit the link", onclick: () => chooseLink(k), ondblclick: () => openDialog("link", k), oncontextmenu: (e) => linkMenu(e, k) },
+    rows.push(h("div", { class: "mc-row" + (on ? " sel" : ""), style: `--d:${d}`, "data-link": k, title: "click: its parts and axes shown in the 3D view · double click: edit the link", onclick: () => chooseLink(k), ondblclick: () => openDialog("link", k), oncontextmenu: (e) => linkMenu(e, k) },
       h("span", { class: "mc-dot", style: `background:${rgb(k)}` }), h("span", { class: "nm" }, h("b", {}, L.name)),
       L.parts.length ? h("span", { class: "mark ok", title: `${L.parts.length} parts` }, "✓") : h("span", { class: "mark bad", title: "no parts: add them (Edit Link)" }, "!"), h("span", { class: "meta" }, `${L.parts.length} parts · ${mass}`)));
   };
@@ -238,20 +348,79 @@ function renderRobotNav() {
   walk("", 0);
   for (const k of links.map((L, k) => k).filter((k) => !seen.has(k))) { rows.push(h("div", { class: "vw-hint", style: "padding: 2px 8px" }, `${links[k].name}: on ${links[k].parent}, which is not in the chain`)); linkRow(k, 1); }
   put(el, rows);
+  renderLinkCard();
+}
+// ---- the Robot navigator's details card: the chosen link and its joint, with what to do next
+function renderLinkCard() {
+  const el = $("linkcard"); if (!el || !S.spec) return;
+  const k = S.openLink, L = S.spec.links[k];
+  if (!L) { put(el, h("div", { class: "vw-hint" }, "Choose a link below: its parts and axes are shown in the 3D view.")); return; }
+  const J = L.parent ? L.joint : null, c = J ? jointCheck(L) : null, sj = S.sim && S.sim.running && J ? (S.sim.joints || []).find((x) => x.name === J.name) : null;
+  const P = L.parts.map((i) => S.byId.get(i)).filter(Boolean), nSmall = P.filter((p) => p.kind === "small").length;
+  const mass = L.mass_kg ? `${L.mass_kg} kg (typed)` : `${fmt(P.reduce((a, p) => a + p.vol_cm3, 0) * (S.mats[L.material] || 2700) * 1e-6, 3)} kg (${L.material})`;
+  const kids = S.spec.links.filter((x) => x.parent === L.name).map((x) => x.name);
+  const lim = J && (J.type === "revolute" ? `${J.lower}° … ${J.upper}°` : J.type === "prismatic" ? `${J.lower} … ${J.upper} mm` : J.type === "continuous" ? "none (continuous)" : "–");
+  const par = S.spec.links.findIndex((x) => x.name === L.parent);
+  put(el, h("div", { class: "ch" }, h("span", { class: "mc-dot", style: `background:${rgb(k)}` }), h("b", {}, L.name),
+      L.parts.length ? h("span", { class: "mark ok" }, "✓") : h("span", { class: "mark bad", title: "no parts" }, "!"),
+      h("span", { class: "meta" }, L.parent ? h("span", {}, "on ", h("span", { class: "mc-link", onclick: () => chooseLink(par) }, L.parent)) : "the base")),
+    h("table", {}, h("tr", {}, h("th", {}, "parts"), h("td", {}, `${P.length}${nSmall ? ` (${nSmall} screws, nuts)` : ""}`, " ", h("span", { class: "mc-link", onclick: () => { nav("assembly"); select(L.parts); if (L.parts[0] != null) reveal(L.parts[0]); } }, "in the Assembly →"))),
+      h("tr", {}, h("th", {}, "mass"), h("td", {}, mass)),
+      kids.length ? h("tr", {}, h("th", {}, "carries"), h("td", {}, ...kids.flatMap((n, i) => [i ? ", " : "", h("span", { class: "mc-link", onclick: () => chooseLink(S.spec.links.findIndex((x) => x.name === n)) }, n)]))) : null,
+      J ? h("tr", {}, h("th", {}, "joint"), h("td", {}, h("b", {}, J.name), ` · ${J.type}`, " ", h("span", { class: "mark " + (c.ok ? (c.soft ? "soft" : "ok") : "bad") }, c.ok ? (c.soft ? "◐" : "✓") : "!"))) : null,
+      J && J.type !== "fixed" ? h("tr", {}, h("th", {}, "axis"), h("td", {}, axisText(J))) : null,
+      J ? h("tr", {}, h("th", {}, "state"), h("td", { class: c.ok ? "" : "mc-bad" }, c.why)) : null,
+      J && J.type !== "fixed" ? h("tr", {}, h("th", {}, "limits"), h("td", {}, `${lim} · ${J.effort} ${J.type === "prismatic" ? "N" : "N·m"} · ${J.velocity} ${J.type === "prismatic" ? "m/s" : "rad/s"}`)) : null,
+      h("tr", {}, h("th", {}, "frame"), h("td", {}, (() => { const a = linkAxes(L); return !L.frame ? (L.parent ? "as the robot's frame" : "CAD axes") : a ? `x ${dirName(a[0])} · y ${dirName(a[1])} · z ${dirName(a[2])}` : "x and z along each other"; })(),
+        " ", h("span", { class: "mc-link", onclick: () => openDialog("link", k) }, "set…"))),
+      ((S.spec.tip && S.spec.tip.link) || chainEnd()) === L.name ? h("tr", {}, h("th", {}, "end effector"), h("td", {}, S.spec.tip && S.spec.tip.point_mm ? `tcp at (${S.spec.tip.point_mm.map((x) => fmt(x, 0)).join(", ")}) mm` : "this link (the tip)")) : null),
+    sj ? jointRow(sj) : null,
+    h("div", { class: "acts" }, h("button", { class: "vw-btn small", onclick: () => openDialog("link", k) }, "Edit link…"),
+      J ? h("button", { class: "vw-btn small", onclick: () => openDialog("joint", k) }, "Edit joint…") : null,
+      J ? h("button", { class: "vw-btn small", title: "click an axis line, or a part near its bore, in the 3D view", onclick: () => axPickOn(true, k) }, "Axis from 3D") : null,
+      h("button", { class: "vw-btn small", onclick: () => cam("fit", { on: "sel" }) }, "Zoom to"),
+      h("button", { class: "vw-btn small", onclick: () => isolate([...L.parts, ...(par >= 0 ? S.spec.links[par].parts : [])]) }, "Isolate with parent"),
+      J && J.type !== "fixed" ? h("button", { class: "vw-btn small", title: "move this joint (the joint panel)", onclick: () => openDialog("joints") }, "Move ▸") : null));
 }
 const axisText = (J) => { const pre = Object.entries(PRINCIPAL).find(([, v]) => v.every((x, i) => Math.abs(x - J.axis[i]) < 1e-6)); return `${pre ? pre[0] : `(${J.axis.map((x) => fmt(x, 2)).join(", ")})`} at (${J.origin_mm.map((x) => fmt(x, 0)).join(", ")})`; };
-function chooseLink(k, jointOnly) { S.openLink = k; arrowsSync(); renderRobotNav(); if (!jointOnly) select(S.spec.links[k].parts); cue(jointOnly ? "Its arrow is drawn; double click to edit the joint." : "Its parts are selected; double click to edit the link."); }
+function chooseLink(k, jointOnly) {
+  if (k == null || k < 0 || !S.spec.links[k]) return;
+  S.openLink = k; if (S.arrows === "off") S.arrows = "open";
+  arrowsSync(); renderRobotNav();
+  if (!jointOnly) select(S.spec.links[k].parts); else axLines();
+  const L = S.spec.links[k];
+  cue(`${L.name}: its parts highlighted${L.joint && L.parent ? `, ${L.joint.name}'s arrow and the axes through it and ${L.parent} drawn` : ""}. Double click to edit; the card above has the rest.`);
+}
 function linkMenu(e, k) {
   const L = S.spec.links[k];
-  openMenu(e, h("div", { class: "t" }, L.name), item("Edit link…", () => openDialog("link", k)), L.parent ? item("Edit joint…", () => openDialog("joint", k)) : null,
+  openMenu(e, h("div", { class: "t" }, L.name), item("Edit link…", () => openDialog("link", k)), L.parent ? item("Edit joint…", () => openDialog("joint", k)) : null, L.parent && L.joint ? item("Joint axis from the 3D view…", () => axPickOn(true, k)) : null,
     item("Select its parts", () => select(L.parts)), item("Isolate its parts", () => isolate(L.parts)), S.spec.links.length > 1 ? item("Delete link", () => removeLink(k)) : null);
 }
 
-// ---- the Axes navigator (reference geometry)
+// ---- the axes (reference geometry): listed under the parts they go through, in the Assembly navigator
 async function loadAxes() {
   const r = await api("/api/axes", { min_d_mm: +$("mind").value || 0, small: $("axsmall").checked });
-  S.axes = r.axes; S.axActive = []; $("naxes").textContent = S.axes.length; renderFlow(); renderRobotNav();
-  renderAxes();
+  S.axes = r.axes; S.axActive = []; $("naxes").textContent = `${S.axes.length} ⌀`;
+  axIndex(); renderFlow(); renderRobotNav(); renderTree();
+}
+function axIndex() {   // each part's axes (those the filter lets through): shared ones first, then the larger
+  const shared = $("axshared").checked;
+  S.partAx = new Map();
+  for (const a of S.axes) {
+    if (shared && a.parts.length < 2) continue;
+    for (const i of a.parts) { if (!S.partAx.has(i)) S.partAx.set(i, []); S.partAx.get(i).push(a); }
+  }
+  for (const L of S.partAx.values()) L.sort((x, y) => (y.parts.length > 1) - (x.parts.length > 1) || y.area_mm2 - x.area_mm2);
+  $("axcount").textContent = `${S.partAx.size} parts with axes`;
+}
+function axGroups(list) {   // (identical axes: same direction, diameters and parts: a bolt circle's holes, one row)
+  const groups = new Map();
+  for (const a of list) {
+    const key = `${axDir(a)}|${a.diameters_mm.join(",")}|${a.parts.join(",")}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(a);
+  }
+  return [...groups.values()];
 }
 const axDia = (a) => (a.diameters_mm.length > 1 ? `Ø ${a.diameters_mm[0]}–${a.diameters_mm[a.diameters_mm.length - 1]}` : `Ø ${a.diameters_mm[0]}`);
 const axDir = (a) => a.along || `(${a.axis.map((x) => fmt(x, 2)).join(", ")})`;
@@ -263,81 +432,96 @@ function onLine(a, axis, origin) {
   return Math.hypot(...d.map((x, i) => x - t * a.axis[i])) < 1.5;
 }
 const jointsOn = (a) => (S.spec ? S.spec.links.filter((L) => L.parent && L.joint && onLine(a, L.joint.axis, L.joint.origin_mm)).map((L) => L.joint.name) : []);
-// which axes the navigator lists: those of the selected parts (the default), those through the open joint's link and its parent, or all
-function axParts() {
-  if (S.axMode === "all") return null;
-  if (S.axMode === "joint") {
-    const k = S.dlg && S.dlg.kind === "joint" ? S.dlg.k : S.openLink, L = S.spec && S.spec.links[k];
-    if (!L) return new Set();
-    const par = S.spec.links.find((x) => x.name === L.parent);
-    return new Set([...L.parts, ...(par ? par.parts : [])]);
+// the axes drawn in the 3D view: every one (Temporary Axes), those through the open joint's link and its parent (in the joint
+// dialog: through both links first), or those of the selected parts
+function axDrawn() {
+  const shared = $("axshared").checked, ok = (a) => !shared || a.parts.length >= 2;
+  if (S.axAll) return S.axes.filter(ok);
+  const linkK = S.dlg && S.dlg.kind === "joint" ? S.dlg.k : S.nav === "robot" && !S.dlg ? S.openLink : null;
+  if (linkK != null && S.spec && S.spec.links[linkK]) {
+    const L = S.spec.links[linkK], par = L && S.spec.links.find((x) => x.name === L.parent);
+    if (!L) return [];
+    const mine = new Set(L.parts), theirs = new Set(par ? par.parts : []);
+    const both = (a) => a.parts.some((i) => mine.has(i)) && a.parts.some((i) => theirs.has(i));
+    const fromNav = !(S.dlg && S.dlg.kind === "joint");   // (a link chosen in the Robot navigator: its own axes; a joint's dialog: its parent's too)
+    return S.axes.filter((a) => ok(a) && a.parts.some((i) => mine.has(i) || (!fromNav && theirs.has(i)))).sort((x, y) => both(y) - both(x) || y.area_mm2 - x.area_mm2);
   }
-  return new Set(S.sel);
-}
-function axListed() {
-  const P = axParts(), shared = $("axshared") ? $("axshared").checked : true;
-  const base = shared ? S.axes.filter((a) => a.parts.length >= 2) : S.axes;
-  if (!P) return base;
-  const hit = (a) => a.parts.filter((i) => P.has(i)).length;
-  const both = (a) => {   // (for a joint: an axis through both links first)
-    if (S.axMode !== "joint") return 0;
-    const k = S.dlg && S.dlg.kind === "joint" ? S.dlg.k : S.openLink, L = S.spec.links[k], par = L && S.spec.links.find((x) => x.name === L.parent);
-    return L && par && a.parts.some((i) => L.parts.includes(i)) && a.parts.some((i) => par.parts.includes(i)) ? 1 : 0;
-  };
-  return base.filter((a) => hit(a) > 0).sort((x, y) => both(y) - both(x) || hit(y) - hit(x) || y.area_mm2 - x.area_mm2);
-}
-function axMode(m) { S.axMode = m; vw.seg($("axmode"), m); renderAxes(); }
-function renderAxes() {
-  const el = $("axlist"); if (!el) return;
-  const act = new Set(S.axActive), list = axListed();
-  const P = axParts();
-  $("axcount").textContent = `${list.length} of ${S.axes.length}`;
-  const empty = !S.axes.length ? "finding the bores and shafts…" : S.axMode === "sel" && !S.sel.length ? "Select a part (in the Assembly navigator or the 3D view): its bores and shafts are listed here and drawn."
-    : S.axMode === "joint" && !(P && P.size) ? "Open a joint (or choose a link in the Robot navigator): the axes through its link and its parent are listed."
-    : $("axshared").checked ? "no axis shared with another part here: untick shared by 2+ parts to see the parts' own holes" : "no axis at this diameter through these parts (lower Ø ≥, or tick screws' axes)";
-  const groups = new Map();   // (identical axes: same direction, diameters and parts: a bolt circle's holes, one row)
-  for (const a of list) {
-    const key = `${axDir(a)}|${a.diameters_mm.join(",")}|${a.parts.join(",")}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(a);
-  }
-  S.axGroups = [...groups.values()];
-  put(el, list.length ? S.axGroups.slice(0, 300).map((g) => {
-    const a = g[0], n = g.length;
-    const names = a.parts.slice(0, 3).map((i) => label(S.byId.get(i) || { name: i })).join(", ") + (a.parts.length > 3 ? ` +${a.parts.length - 3}` : "");
-    return h("div", { class: "mc-row" + (act.has(a.i) ? " sel" : ""), title: `${axDia(a)} mm · along ${axDir(a)} · through (${a.origin_mm.join(", ")}) mm · ${a.faces.length} faces`,
-      onclick: (e) => axClick(e, a.i), ondblclick: () => zoom(a.parts), oncontextmenu: (e) => axMenu(e, a) },
-      h("span", { class: "ic ax" }, "⌀"), h("span", { class: "dia" }, axDia(a)), h("span", { class: "dir" }, axDir(a)), n > 1 ? h("span", { class: "tag", style: "--c:#64748b", title: `${n} axes alike (holes of a pattern)` }, `×${n}`) : null, h("span", { class: "nm vw-hint" }, names),
-      ...jointsOn(a).map((j) => h("span", { class: "tag", style: "--c:#e0612b" }, j)), h("span", { class: "meta" }, `${a.parts.length} parts`));
-  }) : h("div", { class: "vw-hint", style: "padding: 8px" }, empty));
-  axLines();
+  if (!$("axtree").checked && !(S.dlg && S.dlg.kind === "measure")) return [];
+  return [...new Set(S.sel.flatMap((i) => S.partAx.get(i) || []))];
 }
 function axClick(e, i) {
-  if (S.dlg && S.dlg.kind === "joint") { S.axActive = [i]; useAxis(S.axes[i], S.dlg.k); return; }
+  if (S.dlg && S.dlg.kind === "joint") { S.axActive = [i]; useAxis(S.axes[i], S.dlg.k); renderTree(); return; }
   const measuring = S.dlg && S.dlg.kind === "measure";
-  S.axActive = e.ctrlKey || e.metaKey || measuring ? (S.axActive.includes(i) ? S.axActive.filter((x) => x !== i) : [...S.axActive, i].slice(-2)) : [i];
-  const parts = [...new Set(S.axActive.flatMap((k) => S.axes[k].parts))];
-  if (S.axMode === "all" && parts.length) select(parts); else renderAxes();   // (filtered by the selection: the selection stays)
+  S.axActive = e.ctrlKey || e.metaKey || measuring ? (S.axActive.includes(i) ? S.axActive.filter((x) => x !== i) : [...S.axActive, i].slice(-2)) : S.axActive.length === 1 && S.axActive[0] === i ? [] : [i];
+  renderTree();
   if (measuring) renderDialog();
+  const a = S.axes[i]; if (a && S.axActive.includes(i)) cue(`${axDia(a)} mm along ${axDir(a)} through ${a.parts.length} parts${jointsOn(a).length ? ` · joint ${jointsOn(a).join(", ")}` : ""}. Right click: use it for a joint.`);
 }
 function axLines() {
-  const show = S.nav === "axes" || S.axAll || (S.dlg && ["measure", "joint"].includes(S.dlg.kind));
-  const listed = show ? axListed() : [];
-  const many = S.axAll || (axParts() && listed.length <= 40);   // (the listed axes drawn when they are few: a part's own, a joint's links')
-  const idx = new Set([...(many ? listed.map((a) => a.i) : []), ...S.axActive]);
-  const lines = show ? [...idx].filter((i) => S.axes[i]).map((i) => { const a = S.axes[i]; return { axis: a.axis, origin_mm: a.origin_mm, length_mm: a.length_mm, active: S.axActive.includes(i), label: S.axActive.includes(i) ? `${axDia(a)} ${axDir(a)}` : "" }; }) : [];
+  let listed = axDrawn();
+  if (S.axPick && !(S.dlg && S.dlg.kind === "joint") && !S.axAll) {   // (picking for any joint: the axes of the parts shown, to click)
+    const shown = new Set(S.shown), shared = $("axshared").checked;
+    listed = S.axes.filter((a) => (!shared || a.parts.length >= 2) && a.parts.some((i) => shown.has(i)));
+  }
+  const many = S.axAll || S.axPick || listed.length <= 40;   // (the listed axes drawn when they are few: a part's own, a joint's links')
+  const idx = new Set([...(many ? listed.slice(0, 200).map((a) => a.i) : listed.slice(0, 40).map((a) => a.i)), ...S.axActive]);
+  const lines = [...idx].filter((i) => S.axes[i]).map((i) => { const a = S.axes[i]; return { i, axis: a.axis, origin_mm: a.origin_mm, length_mm: a.length_mm, parts: a.parts, active: S.axActive.includes(i), label: S.axActive.includes(i) ? `${axDia(a)} ${axDir(a)}` : "" }; });
   const sig = JSON.stringify(lines);
   if (sig !== S.axSig) { S.axSig = sig; api("/api/axes_show", { lines }); }
 }
+function axFor(a) {   // the joints an axis may be for: ★ through both the link and its parent first, then through the link or the parent
+  const P = new Set(a.parts);
+  return S.spec.links.map((L, k) => {
+    if (!L.parent || !L.joint || L.joint.type === "fixed") return null;
+    const par = S.spec.links.find((x) => x.name === L.parent), m = L.parts.some((i) => P.has(i)), p = !!par && par.parts.some((i) => P.has(i));
+    return { L, k, score: (m && p ? 2 : m || p ? 1 : 0) + (onLine(a, L.joint.axis, L.joint.origin_mm) ? 0.5 : 0), on: onLine(a, L.joint.axis, L.joint.origin_mm), both: m && p };
+  }).filter(Boolean).sort((x, y) => y.score - x.score || x.k - y.k);
+}
 function axMenu(e, a) {
-  const links = S.spec.links.map((L, k) => [L, k]).filter(([L]) => L.parent && L.joint);
-  openMenu(e, h("div", { class: "t" }, `${axDia(a)} mm along ${axDir(a)}`), item("Select its parts", () => select(a.parts)), item("Isolate its parts", () => isolate(a.parts)),
-    links.length ? h("div", { class: "t" }, "Use for the joint") : null, ...links.map(([L, k]) => item(`${L.joint.name} (${L.name})`, () => useAxis(a, k))));
+  const c = axFor(a), good = c.filter((x) => x.score >= 1), rest = c.filter((x) => x.score < 1);
+  const it = (x) => item(`${x.both ? "★ " : ""}${x.L.joint.name} · ${x.L.name} on ${x.L.parent}${x.on ? " (on it now)" : ""}`, () => {
+    useAxis(a, x.k); S.cueNext = `${x.L.joint.name}: ${axDia(a)} mm along ${axDir(a)}. OK keeps it; click another axis to change it.`;
+    if (!(S.dlg && S.dlg.kind === "joint" && S.dlg.k === x.k)) openDialog("joint", x.k); else { cue(S.cueNext); S.cueNext = null; }
+  });
+  openMenu(e, h("div", { class: "t" }, `${axDia(a)} mm along ${axDir(a)} · ${a.parts.length} parts`),
+    c.length ? h("div", { class: "t" }, "Set as the joint axis of") : h("div", { class: "t" }, "no joints yet: Robot → Links, then Joints"),
+    ...good.map(it), rest.length ? h("details", { class: "mc-more" }, h("summary", {}, `other joints (${rest.length})`), ...rest.map(it)) : null,
+    h("div", { class: "t" }, "Its parts"), item("Select them", () => select(a.parts)), item("Isolate them", () => isolate(a.parts)));
+}
+// picking an axis in the 3D view: its line (always clickable) or, while picking, a part near its bore
+async function axPickOn(on, forLink = null) {
+  S.axPick = !!on; S.axPickFor = on ? forLink : null;
+  if (on && S.mode && S.mode.startsWith("jax")) await pickFaces(null);
+  await api("/api/axis_pick", { on: S.axPick, shared: $("axshared").checked });
+  const b = document.querySelector('[data-cmd="axpick"]'); if (b) b.classList.toggle("on", S.axPick);
+  const k = S.dlg && S.dlg.kind === "joint" ? S.dlg.k : S.axPickFor, L = k != null && S.spec.links[k];
+  $("pickbar").hidden = !S.axPick;
+  $("picksay").textContent = L ? `Click an axis line, or a part near its bore: the axis of ${L.joint.name} (${L.name})` : "Click an axis line, or a part near its bore, then choose its joint";
+  if (S.axPick) cue(S.cueNext || $("picksay").textContent + ". Esc or Done stops.");
+  S.cueNext = null;
+  axLines(); if (S.dlg && S.dlg.kind === "joint") renderDialog();
+}
+function axisPicked(d) {
+  if (d.i == null || !S.axes[d.i]) { const p = S.byId.get(d.part); cue(`No ${$("axshared").checked ? "shared " : ""}axis near the click (on ${p ? label(p) : "a part"}): click nearer a bore or a shaft, or untick shared.`); return; }
+  const a = S.axes[d.i];
+  S.axActive = [d.i];
+  const host = d.part != null ? d.part : a.parts[0]; S.axOpen.add(host); S.axShut.delete(host);
+  if (S.nav === "assembly") reveal(host); else renderTree();
+  const k = S.dlg && S.dlg.kind === "joint" ? S.dlg.k : S.axPickFor;
+  if (S.dlg && S.dlg.kind === "measure") { S.axActive = [...new Set([...(S.prevAx || []), d.i])].slice(-2); S.prevAx = S.axActive; renderTree(); renderDialog(); return; }
+  if (k != null && S.spec.links[k] && S.spec.links[k].joint) {
+    useAxis(a, k);
+    if (!(S.dlg && S.dlg.kind === "joint")) { axPickOn(false); openDialog("joint", k); }
+    cue(`${S.spec.links[k].joint.name}: ${axDia(a)} mm along ${axDir(a)} (picked in the 3D view). OK to keep it, or click another.`);
+    return;
+  }
+  const r = document.getElementById("vw-view").getBoundingClientRect(), sp = d.screen || [0.5, 0.5];
+  axMenu({ preventDefault() {}, clientX: r.left + sp[0] * r.width, clientY: r.top + sp[1] * r.height }, a);
 }
 function useAxis(a, k) {
   const J = S.spec.links[k].joint;
   J.axis = a.axis.map((x) => +x.toFixed(6)); J.origin_mm = a.origin_mm.map((x) => +x.toFixed(3));
-  saveSpec(); arrowsSync(); renderAxes(); renderRobotNav(); if (S.dlg) renderDialog();
+  saveSpec(); arrowsSync(); renderTree(); renderRobotNav(); if (S.dlg) renderDialog();
   cue(`${J.name}: ${axDia(a)} mm along ${axDir(a)}. OK to keep it.`);
 }
 function measure() {
@@ -383,8 +567,8 @@ function flowSteps() {
     { k: "urdf", n: 6, t: "Create URDF", st: !robotOk || !joints.length ? "todo" : j && j.state === "running" ? "run" : current ? (j.result.validation.ok ? "done" : "bad") : j && j.state === "done" ? "warn" : j && j.state === "failed" ? "bad" : "todo",
       d: j && j.state === "running" ? "building…" : current ? (j.result.validation.ok ? `✓ ${j.result.validation.checks.length} checks · ${j.result.mass_kg} kg` : "✗ some checks failed") : j && j.state === "done" ? "out of date: the robot changed" : j && j.state === "failed" ? "failed" : "build and check it",
       go: () => openDialog("urdf"), hint: "Export → Create URDF builds the robot and checks it." },
-    { k: "sim", n: 7, t: "Simulate", st: current && j.result.validation.ok ? "done" : "todo", d: current && j.result.validation.ok ? "open in robot-studio" : "after the URDF",
-      go: () => { if (current) { openDialog("urdf"); cue(`In robot-studio: python -m worldstudio ${j.result.project.replace(/\/project\.yaml$/, "")}`); } else openDialog("urdf"); }, hint: "" },
+    { k: "sim", n: 7, t: "Simulate", st: current && j.result.validation.ok ? "done" : "todo", d: current && j.result.validation.ok ? "robot-studio · or the Joint Panel" : joints.length ? "try the joints: Joint Panel" : "after the joints",
+      go: () => { if (current) { openDialog("urdf"); cue(`In robot-studio: python -m worldstudio ${j.result.project.replace(/\/project\.yaml$/, "")} — or Motion → Joint Panel here.`); } else if (joints.length) openDialog("joints"); else openDialog("urdf"); }, hint: "" },
   ];
 }
 const specSig = () => JSON.stringify(S.spec ? S.spec.links.map((L) => [L.name, L.parent, [...L.parts].sort((a, b) => a - b), L.material, L.mass_kg || null, L.joint]) : null);   // (what the URDF is made of)
@@ -447,9 +631,9 @@ async function jointsFromAxes() {
 // ================================================================ dialogs (PropertyManager): OK applies and closes, Apply keeps it open, Cancel undoes
 const DLG = {
   link: { title: (k) => `Link · ${S.spec.links[k] ? S.spec.links[k].name : ""}`, cue: "Select the link's parts in the Assembly navigator or the 3D view, then Add selected. ✓ when done.", spec: true },
-  joint: { title: (k) => `Joint · ${S.spec.links[k] && S.spec.links[k].joint ? S.spec.links[k].joint.name : ""}`, cue: "Click an axis in the Axes navigator, choose a detected axis, or Pick faces of a bore or flange in the 3D view.", spec: true },
-  explode: { title: () => "Exploded View", cue: "Drag the sliders: the groups apart, then the parts apart." },
-  measure: { title: () => "Measure", cue: "Click two axes in the Axes navigator: their angle and distance." },
+  joint: { title: (k) => `Joint · ${S.spec.links[k] && S.spec.links[k].joint ? S.spec.links[k].joint.name : ""}`, cue: "Choose a detected axis (★: through both links), click an axis under a part in the Assembly navigator, or Pick faces of a bore or flange in the 3D view.", spec: true },
+  explode: { title: () => "Exploded View", cue: "Drag Distance (or Animate): the groups come apart, the axes and joint arrows with them; Spread pulls each group's parts apart." },
+  measure: { title: () => "Measure", cue: "Select a part: its axes open under it in the Assembly navigator. Click two axes: their angle and distance." },
   mass: { title: () => "Mass Properties", cue: "From the parts' meshes and each link's material or typed mass." },
   urdf: { title: () => "Create URDF", cue: "Choose the engine and Create: the URDF is checked and the robot folder written." },
   edit: { title: () => "Edit in SolidCraft", cue: "Edit the assembly in SolidCraft, then bring the STEP back: the robot's links keep their parts." },
@@ -458,6 +642,8 @@ const DLG = {
   amove: { title: () => "Move / Rotate", cue: "Select parts (a whole sub-assembly moves as one), give a translation and a rotation, then Move." },
   areplace: { title: () => "Replace Part", cue: "Select one part, choose the STEP of its new shape, then Replace: it keeps the part's place." },
   ainsert: { title: () => "Insert Part", cue: "Choose a STEP and where it goes, then Insert." },
+  studio: { title: () => "Export to Studio", cue: "A name for the project in robot-studio's examples, then Create: the URDF is built, checked and written there with its config." },
+  joints: { title: () => "Joint Panel", cue: "Drag a joint's slider (or type its value): the joint moves at its speed, its parts with it; the bar is the gravity load against its effort." },
 };
 function openDialog(kind, k) {
   if (S.dlg && (S.dlg.kind !== kind || S.dlg.k !== k)) closeDialog(true);
@@ -467,31 +653,36 @@ function openDialog(kind, k) {
     S.openLink = k; arrowsSync();
   }
   S.dlg = { kind, k, snap: DLG[kind].spec ? JSON.stringify(S.spec) : null };
-  if (kind === "joint") { S.axMode = "joint"; vw.seg($("axmode"), "joint"); nav("axes"); } else if (kind === "measure") nav("axes"); else if (kind === "link") nav("assembly");
+  if (kind === "joint" || kind === "measure" || kind === "link") nav("assembly");
+  if (kind === "explode") $("exbar").hidden = true;
   if (kind === "mass") massCalc();
+  if (kind === "joint") axPickOn(true);
+  if (kind === "joints") sim("on");
   renderDialog(); renderRobotNav(); axLines();
   cue(DLG[kind].cue);
 }
 async function closeDialog(ok) {
   const d = S.dlg; if (!d) return;
-  S.dlg = null; $("dialog").hidden = true;
+  S.dlg = null; $("dialog").hidden = true; $("exbar").hidden = !S.exploded; layout();
+  if (S.axPick) axPickOn(false);
+  simLive();
   if (S.mode && S.mode.startsWith("jax")) { const r = await api("/api/pick", { link: null }); viewSync(r); }
   if (!ok && d.snap) { S.spec = JSON.parse(d.snap); await saveSpec(true); arrowsSync(); }
   else if (d.snap) await saveSpec(true);
-  renderRobotNav(); axLines();
+  renderRobotNav(); renderTree();
   cue(ok ? "Done." : "Cancelled.");
 }
 function applyDialog() { if (S.dlg && S.dlg.snap) { saveSpec(true); S.dlg.snap = JSON.stringify(S.spec); cue("Applied: the dialog stays open."); } }
 function renderDialog() {
   const d = S.dlg, el = $("dialog"); if (!d) return;
-  el.hidden = false;
+  layout();
   const keep = el.querySelector(".dl-body") ? el.querySelector(".dl-body").scrollTop : 0;
   const head = h("div", { class: "dl-head" }, h("span", { class: "dl-title" }, DLG[d.kind].title(d.k)),
     h("button", { class: "dl-ok", title: "OK (Enter)", onclick: () => closeDialog(true) }, "✓"),
     DLG[d.kind].spec ? h("button", { class: "dl-apply", title: "Apply: keep the dialog open", onclick: applyDialog }, "Apply") : null,
     h("button", { class: "dl-cancel", title: DLG[d.kind].spec ? "Cancel: undo what this dialog changed (Esc)" : "Close (Esc)", onclick: () => closeDialog(false) }, "✕"));
   const body = { link: linkBody, joint: jointBody, explode: explodeBody, measure: measureBody, mass: massBody, urdf: urdfBody, edit: editBody, open: openBody,
-    adelete: adeleteBody, amove: amoveBody, areplace: areplaceBody, ainsert: ainsertBody }[d.kind](d.k);
+    adelete: adeleteBody, amove: amoveBody, areplace: areplaceBody, ainsert: ainsertBody, joints: jointsBody, studio: studioBody }[d.kind](d.k);
   put(el, head, h("div", { class: "dl-body" }, body));
   el.querySelector(".dl-body").scrollTop = keep;
 }
@@ -519,14 +710,85 @@ function linkBody(k) {
         h("div", { class: "g" }, h("span", { onclick: () => select(ps.map((p) => p.id)) }, `${g} (${ps.length})`), h("button", { class: "mc-x", title: "take them out", onclick: () => dropParts(ps.map((p) => p.id)) }, "×")),
         ...ps.sort((a, b) => b.vol_cm3 - a.vol_cm3).map((p) => h("div", { class: "p" + (sel.has(p.id) ? " sel" : ""), onclick: (e) => select([p.id], e.ctrlKey || e.metaKey ? "toggle" : "set") },
           h("span", {}, label(p)), h("span", {}, `${fmt(p.vol_cm3)} cm³`), h("button", { class: "mc-x", title: "take it out", onclick: (e) => { e.stopPropagation(); dropParts([p.id]); } }, "×")))])) : null),
+    grp("Colour", row(h("label", { class: "k" }, "link colour"), h("input", { type: "color", value: L.color || DEFAULT_HEX, onchange: (e) => set(() => { L.color = e.target.value; }) }),
+        L.color ? h("button", { class: "vw-btn small", onclick: () => set(() => { L.color = null; }) }, "none") : null,
+        h("button", { class: "vw-btn small", title: "bind this colour to every part of the link (over the STEP's)", onclick: () => bindColour(L.parts, L.color || DEFAULT_HEX) }, "to all its parts")),
+      h("div", { class: "vw-hint" }, "The colour of its parts that have none of their own (bound, or from the STEP); a part's colour: its swatch in the Assembly navigator, or right click → Colour.")),
     grp("Mass", row(h("label", { class: "k" }, "Material"), h("select", { onchange: (e) => set(() => { L.material = e.target.value; }) }, ...Object.keys(S.mats).map((m) => h("option", { value: m, selected: m === L.material }, m)))),
       row(h("label", { class: "k" }, "Mass kg"), h("input", { type: "number", step: "any", min: "0", value: L.mass_kg || "", placeholder: "from the material", onchange: (e) => set(() => { L.mass_kg = +e.target.value || null; }) }))),
+    frameGroup(L, set),
+    tipGroup(L, set),
     L.parent && L.joint ? row(h("button", { class: "vw-btn small", onclick: () => openDialog("joint", k) }, `Its joint ${L.joint.name} →`)) : null,
   ];
+}
+// a link's frame: its x, y, z in the CAD's axes (y = z × x), drawn in the 3D view (x red, y green, z blue)
+const FDIRS = ["+x", "-x", "+y", "-y", "+z", "-z"];
+const vunit = (v) => { const n = Math.hypot(...v); return n > 1e-9 ? v.map((x) => x / n) : null; };
+const vcross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const vdot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+function fdir(v, J) {
+  if (Array.isArray(v)) return vunit(v);
+  if (v === "joint" || v === "-joint") return J && J.axis ? vunit(J.axis.map((x) => (v[0] === "-" ? -x : x))) : null;
+  return PRINCIPAL[v] ? [...PRINCIPAL[v]] : null;
+}
+function frameAxes(f, J) {   // -> [x, y, z] or null (as frames.frame_matrix)
+  if (!f) return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const z = fdir(f.z || "+z", J); if (!z) return null;
+  let x = f.x != null ? fdir(f.x, J) : null;
+  if (!x || Math.abs(vdot(x, z)) > 0.999) { if (f.x != null && x) return null; x = [[1, 0, 0], [0, 1, 0], [0, 0, 1]].sort((a, b) => Math.abs(vdot(a, z)) - Math.abs(vdot(b, z)))[0]; }
+  const d = vdot(x, z); x = vunit(x.map((v, i) => v - d * z[i]));
+  return [x, vcross(z, x), z];
+}
+const dirName = (v) => { const e = Object.entries(PRINCIPAL).find(([, p]) => vdot(p, v) > 0.9999); return e ? e[0].replace("-", "−") : `(${v.map((x) => fmt(x, 2)).join(", ")})`; };
+const baseFrame = () => (S.spec.links[0] && S.spec.links[0].frame) || null;
+const linkAxes = (L) => frameAxes(L.frame || (L.parent ? baseFrame() : null), L.joint);   // (no frame: the base's)
+function frameEditor(f, J, put, base, dflt) {   // z and x choosers for a frame object (or null: dflt, the base's), put(newFrame)
+  const cur = f || dflt || {}, ax = frameAxes(f || dflt || null, J);
+  const opts = (key) => [...FDIRS, ...(J && J.type !== "fixed" && J.axis ? ["joint", "-joint"] : [])].map((v) => h("option", { value: v, selected: (cur[key] || (key === "z" ? "+z" : f ? "" : "+x")) === v }, v === "joint" ? "along the joint axis" : v === "-joint" ? "against the joint axis" : `CAD ${v.replace("-", "−")}`));
+  const change = (key, v) => { const n = { z: cur.z || "+z", x: cur.x || "+x", [key]: v }; if (Math.abs(vdot(fdir(n.z, J) || [0, 0, 1], fdir(n.x, J) || [1, 0, 0])) > 0.999) { const z = fdir(n.z, J); n.x = key === "x" ? n.x : ["+x", "+y", "+z"].sort((a, b) => Math.abs(vdot(PRINCIPAL[a], z)) - Math.abs(vdot(PRINCIPAL[b], z)))[0]; if (key === "x") { cue("x and z must not be along each other"); return; } } put(n); };
+  return [
+    row(h("span", { class: "vw-seg" },
+      h("button", { class: !f ? "on" : "", title: base ? "the STEP's own x, y, z" : "parallel to the robot's (the base's) frame as built", onclick: () => put(null) }, base ? "CAD axes" : "as the robot's frame"),
+      J && J.type !== "fixed" && J.axis ? h("button", { class: f && f.z === "joint" ? "on" : "", title: "z along the joint axis, x the CAD axis most square to it", onclick: () => { const x = cur.x && cur.x !== "joint" && cur.x !== "-joint" && Math.abs(vdot(fdir(cur.x, J) || [0, 0, 0], fdir("joint", J))) < 0.999 ? cur.x : null; put({ z: "joint", x }); } }, "z along the joint") : null,
+      base ? h("button", { class: f && f.x === "-x" && (f.z || "+z") === "+z" ? "on" : "", title: "the robot faces the CAD's −x: turned to face +x in the URDF", onclick: () => put({ z: "+z", x: "-x" }) }, "face CAD −x") : null)),
+    row(h("label", { class: "k" }, "z"), h("select", { onchange: (e) => change("z", e.target.value) }, ...opts("z"))),
+    row(h("label", { class: "k" }, "x"), h("select", { onchange: (e) => change("x", e.target.value) }, f && !cur.x ? h("option", { value: "", selected: true }, "(most square to z)") : null, ...opts("x"))),
+    h("div", { class: ax ? "vw-hint" : "mc-bad" }, ax ? `x ${dirName(ax[0])} · y ${dirName(ax[1])} · z ${dirName(ax[2])} (in the CAD's axes)` : "x and z are along each other"),
+  ];
+}
+function frameGroup(L, set) {
+  const base = !L.parent;
+  return grp("Frame (x, y, z)", ...frameEditor(L.frame, L.joint, (f) => set(() => { L.frame = f; }), base, base ? null : baseFrame()),
+    h("div", { class: "vw-hint" }, base
+      ? "The robot's own frame: the URDF's root. Its x is the robot's front (ROS: x forward, z up). Its origin: the spec's origin."
+      : `Its origin stays at the joint's point; only its directions change. The joint axis keeps its direction in space (written in this frame). Drawn in the 3D view: x red, y green, z blue.`));
+}
+// the end effector (robotnode's tip): a link, a point on it (the tool centre), the tool's own frame
+function tipGroup(L, set) {
+  const sp = S.spec, t = sp.tip || (sp.tip = { link: null, point_mm: null, frame: null });
+  const end = chainEnd(), mine = (t.link || end) === L.name;
+  const setT = (fn) => set(() => { fn(t); });
+  if (!mine) return grp("End effector", h("div", { class: "vw-hint" }, `The end effector is on ${t.link || end}${t.link ? "" : " (the end of the chain)"}.`),
+    row(h("button", { class: "vw-btn small", onclick: () => setT((x) => { x.link = L.name; x.point_mm = null; x.frame = null; }) }, "Make this link the end effector")));
+  const vec = (i) => h("input", { type: "number", step: 0.1, value: t.point_mm ? +t.point_mm[i].toFixed(2) : "", placeholder: "xyz"[i], style: "width: 5.6em", onchange: (e) => setT((x) => { const at = (L.joint && L.parent ? L.joint.origin_mm : sp.origin_mm) || [0, 0, 0]; x.point_mm = x.point_mm || [...at]; x.point_mm[i] = +e.target.value; }) });
+  return grp("End effector (tip)", h("div", { class: "vw-hint" }, `This link carries the tool frame${t.link ? "" : " (the end of the chain, by default)"}: the studio moves it in teleop and tasks.`),
+    row(h("label", { class: "k" }, "tool point mm"), vec(0), vec(1), vec(2)),
+    row(h("button", { class: "vw-btn small", disabled: !S.sel.length, title: "the middle of the selected parts' boxes (the fingertips, a flange)", onclick: () => setT((x) => { x.point_mm = selMiddle(); }) }, "Middle of the selection"),
+      t.point_mm ? h("button", { class: "vw-btn small", onclick: () => setT((x) => { x.point_mm = null; }) }, "At the link's origin") : null),
+    h("div", { class: "vw-hint" }, "Tool frame"),
+    ...frameEditor(t.frame, null, (f) => setT((x) => { x.frame = f; }), false, L.frame || baseFrame()),
+    h("div", { class: "vw-hint" }, t.point_mm || t.frame ? "A fixed link tcp is added on this link at the point, in the tool frame: robotnode's tip." : "No point and no frame of its own: the tip is the link itself."),
+    t.link ? row(h("button", { class: "vw-btn small", onclick: () => setT((x) => { x.link = null; x.point_mm = null; x.frame = null; }) }, "Back to the end of the chain")) : null);
+}
+function chainEnd() {
+  const par = new Map(S.spec.links.map((L) => [L.name, L.parent]));
+  const depth = (n) => { let d = 0; while (par.get(n) && d < 1000) { n = par.get(n); d++; } return d; };
+  return S.spec.links.reduce((b, L) => (depth(L.name) > depth(b) ? L.name : b), S.spec.links[0].name);
 }
 function renameLink(k, name) {
   const old = S.spec.links[k].name; name = (name || "").replace(/[^\w-]/g, "_") || old;
   for (const L of S.spec.links) if (L.parent === old) L.parent = name;
+  if (S.spec.tip && S.spec.tip.link === old) S.spec.tip.link = name;
   S.spec.links[k].name = name; saveSpec(); renderRobotNav(); renderDialog();
 }
 function jointBody(k) {
@@ -551,7 +813,9 @@ function jointBody(k) {
         h("button", { class: "vw-btn small", title: "the other way round", onclick: () => set(() => { J.axis = J.axis.map((x) => (+x ? -x : 0)); }) }, "⇄ Flip")),
       row(h("label", { class: "k" }, "direction"), ...vec("axis", 0.001)),
       row(h("label", { class: "k" }, "point mm"), ...vec("origin_mm", 0.1)),
-      row(h("button", { class: "vw-btn small" + (pick ? " primary" : ""), onclick: () => pickFaces(pick ? null : k) }, pick ? "● Picking faces (click again to stop)" : "Pick faces in the 3D view"),
+      row(h("button", { class: "vw-btn small" + (S.axPick ? " primary" : ""), title: "click an axis line in the 3D view, or a part near its bore", onclick: () => axPickOn(!S.axPick) }, S.axPick ? "● Picking an axis in the 3D view" : "Pick an axis in the 3D view"),
+        h("button", { class: "vw-btn small" + (pick ? " primary" : ""), title: "click the faces of a bore, a shaft or a flange", onclick: () => pickFaces(pick ? null : k) }, pick ? "● Picking faces (click again to stop)" : "Pick faces")),
+      row(
         h("button", { class: "vw-btn small", disabled: !S.sel.length, title: "the point: the middle of the selected parts' boxes", onclick: () => set(() => { J.origin_mm = selMiddle(); }) }, "Middle of the selection")),
       S.pickSay && pick ? h("div", { class: "dl-picking" }, S.pickSay) : null) : null,
     J.type === "revolute" || J.type === "prismatic" ? grp("Limits", row(h("label", { class: "k" }, J.type === "revolute" ? "lower, upper °" : "lower, upper mm"), num("lower"), num("upper"))) : null,
@@ -565,22 +829,64 @@ function selMiddle() {
   return lo.map((x, i) => +((x + hi[i]) / 2).toFixed(2));
 }
 async function pickFaces(k) {
+  if (k !== null && S.axPick) await axPickOn(false);
   S.pickSay = k === null ? "" : "click the faces of a bore, a shaft or a flange";
   const r = await api("/api/pick", { link: k }); viewSync(r); renderDialog();
   cue(k === null ? DLG.joint.cue : "Click a cylindrical or a flat face in the 3D view (a click again takes it out). Esc stops.");
 }
+// the exploded view: sent as the slider moves (the newest value once the last one is drawn), animated, the camera fitted after
+function explodeTo(amount, parts, fit) {
+  S.exA = Math.max(0, Math.min(3, +amount || 0)); if (parts != null) S.exP = Math.max(0, Math.min(3, +parts || 0));
+  S.exWant = { by: S.exBy || "subs", amount: S.exA, parts: +S.exP || 0, fit: !!fit };
+  exUI();
+  if (!S.exBusy) exSend();
+}
+async function exSend() {
+  S.exBusy = true;
+  while (S.exWant) { const w = S.exWant; S.exWant = null; try { viewSync(await vw.api("/api/explode", w)); } catch (e) { cue(String(e.message || e)); } }
+  S.exBusy = false;
+}
+function exAnimate(to, from) {
+  cancelAnimationFrame(S.exAnim);
+  const a = from != null ? from : +S.exA || 0, t0 = performance.now(), T = 900;
+  const step = (t) => {
+    const u = Math.min(1, (t - t0) / T), e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+    explodeTo(a + (to - a) * e, null, u === 1 && S.exFit !== false);
+    if (u < 1) S.exAnim = requestAnimationFrame(step);
+  };
+  S.exAnim = requestAnimationFrame(step);
+}
+function exUI() {   // (the sliders' numbers kept in step without drawing the dialog again: a slider being dragged stays)
+  for (const [id, v] of [["exA", S.exA], ["exP", S.exP], ["exquick", S.exA]]) { const el = $(id); if (el && document.activeElement !== el) el.value = +v || 0; }
+  for (const [id, v] of [["exAn", S.exA], ["exPn", S.exP]]) { const el = $(id); if (el && document.activeElement !== el) el.value = Math.round((+v || 0) * 100); }
+}
 function explodeBody() {
-  const go = () => api("/api/explode", { by: S.exBy || "subs", amount: +S.exA || 0, parts: +S.exP || 0 });
-  return [grp("Explode", row(h("span", { class: "vw-seg" }, ...[["subs", "sub-assemblies"], ["links", "robot links, along their joints"]].map(([v, t]) =>
-      h("button", { class: (S.exBy || "subs") === v ? "on" : "", onclick: () => { S.exBy = v; go(); renderDialog(); } }, t)))),
-    row(h("label", { class: "k" }, "groups apart"), h("input", { type: "range", min: "0", max: "2", step: "0.05", value: S.exA || 0, style: "flex: 1", oninput: (e) => { S.exA = e.target.value; go(); } })),
-    row(h("label", { class: "k" }, "parts apart"), h("input", { type: "range", min: "0", max: "2", step: "0.05", value: S.exP || 0, style: "flex: 1", oninput: (e) => { S.exP = e.target.value; go(); } })),
-    row(h("button", { class: "vw-btn small", onclick: () => { S.exA = 0; S.exP = 0; go(); renderDialog(); } }, "Collapse (as built)")),
-    h("div", { class: "vw-hint" }, "In the 3D view only; picking a joint's faces puts the parts back as built."))];
+  const by = S.exBy || "subs";
+  const slider = (id, key, max) => [h("input", { type: "range", id, min: "0", max, step: "0.01", value: S[key] || 0, style: "flex: 1",
+      oninput: (e) => { cancelAnimationFrame(S.exAnim); key === "exA" ? explodeTo(e.target.value) : explodeTo(S.exA, e.target.value); },
+      onchange: () => S.exFit !== false && explodeTo(S.exA, S.exP, true) }),
+    h("input", { type: "number", id: id + "n", min: "0", max: String(max * 100), step: "5", value: Math.round((S[key] || 0) * 100), style: "width: 4.4em",
+      onchange: (e) => (key === "exA" ? explodeTo(e.target.value / 100, null, true) : explodeTo(S.exA, e.target.value / 100, true)) }), h("span", { class: "vw-hint" }, "%")];
+  const links = S.spec && S.spec.links.length > 1;
+  return [
+    grp("Explode", row(h("span", { class: "vw-seg" }, ...[["subs", "Sub-assemblies", "each sub-assembly out from the assembly's middle"], ["links", "Robot links", "each link out of its parent along its joint's axis, the chain one after another"]].map(([v, t, tip]) =>
+        h("button", { class: by === v ? "on" : "", title: tip, disabled: v === "links" && !links, onclick: () => { S.exBy = v; explodeTo(S.exA, S.exP, true); renderDialog(); } }, t)))),
+      h("div", { class: "vw-hint" }, by === "links" ? "Each link slides out of its parent along its joint: the joint arrows and the bores' axes go with it." : "Each sub-assembly moves out from the middle: its axes go with it.")),
+    grp("Distance", row(h("label", { class: "k" }, "apart"), ...slider("exA", "exA", 3)),
+      row(...[[0, "As built"], [0.5, "50 %"], [1, "100 %"], [2, "200 %"]].map(([v, t]) => h("button", { class: "vw-btn small", onclick: () => exAnimate(v) }, t))),
+      row(h("label", { class: "k" }, "spread parts"), ...slider("exP", "exP", 2)),
+      h("div", { class: "vw-hint" }, "Spread pulls each group's own parts out from its middle (screws off their holes).")),
+    grp("Show", row(h("button", { class: "vw-btn small primary", title: "from as built to this distance", onclick: () => exAnimate(Math.max(+S.exA || 0, 0.6), 0) }, "▶ Animate"),
+        h("button", { class: "vw-btn small", onclick: () => exAnimate(0) }, "Collapse"), h("button", { class: "vw-btn small", onclick: () => cam("fit") }, "⤢ Fit")),
+      row(h("label", { class: "vw-switch" }, h("input", { type: "checkbox", checked: S.exFit !== false, onchange: (e) => { S.exFit = e.target.checked; } }), " fit the view after a change")),
+      row(h("label", { class: "vw-switch" }, h("input", { type: "checkbox", checked: S.arrows === "all", disabled: !links, onchange: (e) => { S.arrows = e.target.checked ? "all" : "open"; arrowsSync(); } }), " every joint's arrow"),
+        h("label", { class: "vw-switch" }, h("input", { type: "checkbox", checked: S.axAll, onchange: (e) => { S.axAll = e.target.checked; document.querySelector('[data-cmd="tempaxes"]').classList.toggle("on", S.axAll); axLines(); } }), " every axis"))),
+    h("div", { class: "vw-hint" }, "In the 3D view only: the STEP is not changed. Picking a joint's faces puts the parts back as built."),
+  ];
 }
 function measureBody() {
   const m = measure(), A = S.axActive.map((i) => S.axes[i]).filter(Boolean);
-  return [grp("Selections", h("div", { class: "dl-selbox" + (A[0] ? " live" : "") }, A[0] ? `Axis 1: ${axDia(A[0])} ${axDir(A[0])}` : "Axis 1: click an axis in the Axes navigator"),
+  return [grp("Selections", h("div", { class: "dl-selbox" + (A[0] ? " live" : "") }, A[0] ? `Axis 1: ${axDia(A[0])} ${axDir(A[0])}` : "Axis 1: click an axis under a part (select the part: its axes open)"),
       h("div", { class: "dl-selbox" + (A[1] ? " live" : "") }, A[1] ? `Axis 2: ${axDia(A[1])} ${axDir(A[1])}` : "Axis 2: click another")),
     m ? grp("Result", h("table", { class: "dl-kv" }, h("tr", {}, h("th", {}, "Angle"), h("td", {}, `${fmt(m.ang, 2)}°${m.ang < 0.5 ? " (parallel)" : Math.abs(m.ang - 90) < 0.5 ? " (square)" : ""}`)),
       h("tr", {}, h("th", {}, "Distance"), h("td", {}, `${fmt(m.dist, 2)} mm${m.ang < 0.5 ? " between the lines" : " (closest)"}`)))) : null];
@@ -596,7 +902,7 @@ function massBody() {
     h("div", { class: "vw-hint" }, "From the meshes (the own engine's numbers); SolidCraft's export uses the exact solids.")];
 }
 function urdfBody() {
-  const j = S.job, o = S.urdfOpts || (S.urdfOpts = { engine: "auto", chord: 0.1, collision: "parts", runner: "none" });
+  const j = S.job, o = S.urdfOpts || (S.urdfOpts = { engine: "auto", chord: 0.1, collision: "parts", runner: "none", colors: true, detail: "normal" });
   const sel = (key, opts) => h("select", { onchange: (e) => { o[key] = e.target.value; } }, ...opts.map(([v, t]) => h("option", { value: v, selected: o[key] === v }, t)));
   const res = [];
   if (j && j.state === "running") res.push(h("div", { class: "vw-hint" }, `${fmt(j.elapsed || 0, 0)} s · ${j.log || "working…"}`));
@@ -607,18 +913,95 @@ function urdfBody() {
       h("div", { class: "vw-hint" }, `${r.engine === "solidcraft" ? "SolidCraft" : "own engine"} · ${r.seconds} s · ${r.urdf_links} URDF links · ${r.mass_kg} kg · ${v.compiled_mass_kg ?? "–"} kg compiled (moving links)` + (r.matched != null ? ` · ${r.matched}/${r.parts} parts matched` : "")),
       h("table", { class: "dl-kv" }, ...v.checks.map((c) => h("tr", {}, h("th", { class: c.ok ? "mc-ok" : "mc-bad" }, c.ok ? "✓" : "✗"), h("td", {}, c.check, h("div", { class: "vw-hint" }, c.detail))))),
       r.warnings && r.warnings.length ? h("details", {}, h("summary", { class: "vw-hint" }, `${r.warnings.length} warnings`), ...r.warnings.slice(0, 30).map((w) => h("div", { class: "vw-hint" }, w))) : null,
-      h("div", { class: "vw-hint" }, "URDF: ", h("code", {}, r.urdf)), h("div", { class: "vw-hint" }, "robot-studio: ", h("code", {}, `python -m worldstudio ${r.project.replace(/\/project\.yaml$/, "")}`)));
+      h("div", { class: "vw-hint" }, "URDF: ", h("code", {}, r.urdf)), h("div", { class: "vw-hint" }, "robot-studio: ", h("code", {}, `python -m worldstudio ${r.project.replace(/\/project\.yaml$/, "")}`)),
+      r.colors && r.colors.length ? h("div", { class: "vw-hint" }, "colours: ", ...r.colors.map((c) => h("span", { class: "sw", style: `background:${c}`, title: c })), ` ${r.colors.length}`) : null,
+      simplifyResult(r),
+      r.studio ? h("div", { class: "mc-ok" }, `Written to the studio: ${r.studio.path}`, h("div", { class: "vw-hint" }, "open it: ", h("code", {}, r.studio.open))) : null);
   }
   return [grp("Engine", row(sel("engine", [["auto", "auto"], ["solidcraft", "SolidCraft (exact solids)"], ["own", "own (meshes)"]])),
       h("div", { class: "vw-hint" }, S.solidcraft ? "SolidCraft is installed: auto uses it (exact masses; a URDF link a part, fixed to its robot link)." : "SolidCraft's command line is not installed (python tools/get_solidcraft.py --cli): auto uses the own engine.")),
-    grp("Options", row(h("label", { class: "k" }, "mesh chord mm"), h("input", { type: "number", value: o.chord, min: "0.001", step: "0.01", style: "width: 6em", onchange: (e) => { o.chord = +e.target.value; } })),
-      row(h("label", { class: "k" }, "collision"), sel("collision", [["parts", "a convex hull a part"], ["hull", "one hull a link"], ["decompose", "decomposed (V-HACD)"]])),
-      row(h("label", { class: "k" }, "simulator"), sel("runner", [["none", "none"], ["mujoco", "MuJoCo"], ["steel", "Steel"], ["isaac", "Isaac Sim"]]))),
+    grp("Options", row(h("label", { class: "vw-switch", title: "each link's visual split by colour: a mesh and a <material> a colour" }, h("input", { type: "checkbox", checked: o.colors !== false, onchange: (e) => { o.colors = e.target.checked; } }), " colours in the URDF")),
+      h("div", { class: "vw-hint" }, colourSummary())),
+    simplifyOptions(o, true),
+    driveOptions(o),
     row(h("button", { class: "vw-btn primary", id: "createurdf", disabled: j && j.state === "running", onclick: async () => {
       S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
       try { await api("/api/export", o); } catch (e) { S.job = null; renderDialog(); }
     } }, "Create and validate")),
     res.length ? grp("Result", ...res) : null];
+}
+// what the URDF keeps for a simulator (MuJoCo, Isaac Sim): a URDF link a robot link, light visuals, convex collision shapes
+const DETAILS = [["normal", "normal (~25 k faces a link)"], ["fine", "fine (~60 k)"], ["coarse", "coarse (~8 k)"], ["full", "full (the CAD meshes as they are)"]];
+const COLLS = [["parts", "a convex hull a part"], ["hull", "one hull a link"], ["decompose", "decomposed (V-HACD; own engine)"]];
+function simplifyOptions(o, withChord) {
+  const pick = (key, list) => h("select", { onchange: (e) => { o[key] = e.target.value; renderDialog(); } }, ...list.map(([v, t]) => h("option", { value: v, selected: o[key] === v }, t)));
+  return grp("Simplify for simulation",
+    row(h("label", { class: "k" }, "visual detail"), pick("detail", DETAILS)),
+    row(h("label", { class: "k" }, "collision"), pick("collision", COLLS)),
+    withChord ? row(h("label", { class: "k" }, "SolidCraft chord mm"), h("input", { type: "number", value: o.chord, min: "0.001", step: "0.01", style: "width: 6em", onchange: (e) => { o.chord = +e.target.value; } })) : null,
+    h("div", { class: "vw-hint" }, "Always: one URDF link a robot link (SolidCraft's part links folded in, masses and inertias added), no massless links. "
+      + "Each link's visual joined, one mesh a colour, cut down to the detail; collisions convex (what MuJoCo and Isaac Sim use anyway). The physics (masses, inertias, joints) is not changed."));
+}
+function simplifyResult(r) {
+  const m = r.merged, v = r.visuals, k = (n) => (n >= 1e6 ? `${fmt(n / 1e6, 2)} M` : `${fmt(n / 1e3, 0)} k`);
+  const bits = [m ? `${m.links_before} → ${m.links} URDF links` : null, v ? `visual faces ${k(v.faces_before)} → ${k(v.faces)}` : null, r.tip ? `tip ${r.tip}` : null].filter(Boolean);
+  return bits.length ? h("div", { class: "vw-hint" }, bits.join(" · ")) : null;
+}
+// the robot in robot-studio: which simulator, which drives, which controller (robotnode's runner, actuator file and task controller)
+const SIMS = [["none", "none (no simulator)"], ["mujoco", "MuJoCo"], ["steel", "Steel (Newton)"], ["isaac", "Isaac Sim"]];
+const ACTS = [["position", "position drive (the simulator's PD)", "the simulator's own joint drive, PD inside the solver: stiff and stable at a 2 ms step"],
+  ["pd_dc_motor", "explicit PD + DC motor", "robotnode computes the PD each 1 ms step on a DC motor's torque-speed line (Isaac Lab's DCMotor); gains capped by each joint's inertia"],
+  ["mit", "MIT-mode drive", "q*, dq*, kp, kd and a feed-forward torque each cycle, quantised on the MIT frame, 2 ms bus delay, a current loop (Damiao, CubeMars style); gains capped for its step and range"]];
+const CTLS = [["position", "position", "the task controller sends a position setpoint and its gains: the drive's PD does the rest"],
+  ["mit", "MIT (gains and torque)", "the task controller sends q*, dq* and the feed-forward torque (gravity, inertia) each cycle, the drive's gains: impedance and force tasks possible"]];
+const SIM_ACTS = { isaac: ["position", "pd_dc_motor"] };   // (Isaac Sim's runner has no MIT drive)
+function driveOptions(o) {
+  o.runner = o.runner || "none"; o.actuator = o.actuator || "position"; o.control = o.control || "position";
+  const ok = (a) => !SIM_ACTS[o.runner] || SIM_ACTS[o.runner].includes(a);
+  if (!ok(o.actuator)) o.actuator = "position";
+  const tip = (list, v) => (list.find((x) => x[0] === v) || [])[2] || "";
+  const pick = (key, list, en) => h("select", { onchange: (e) => { o[key] = e.target.value; renderDialog(); } },
+    ...list.map(([v, t]) => h("option", { value: v, selected: o[key] === v, disabled: en && !en(v) }, t + (en && !en(v) ? " (not in this simulator)" : ""))));
+  return grp("Simulation (robot-studio)",
+    row(h("label", { class: "k" }, "simulator"), pick("runner", SIMS)),
+    row(h("label", { class: "k" }, "drives"), pick("actuator", ACTS, ok)), h("div", { class: "vw-hint" }, tip(ACTS, o.actuator)),
+    row(h("label", { class: "k" }, "controller"), pick("control", CTLS)), h("div", { class: "vw-hint" }, tip(CTLS, o.control)),
+    h("div", { class: "vw-hint" }, "Written as robot/<name>_actuator.yaml (the drives) and robot/<name>.yaml (runner.kind, the task controller). The gains: the full effort at about 6° off; for an explicit drive robotnode's own stability rule for the step, from each joint's inertia (Pinocchio). Motors' own data (armature, friction) are not known: 0."));
+}
+function colourSummary() {
+  const c = S.colors;
+  if (!c || !c.ready) return "The STEP's colours: being read…";
+  const bound = Object.keys((S.spec && S.spec.colors) || {}).length, nf = Object.values(c.faces || {}).reduce((a, n) => a + n, 0);
+  return `Colours: ${Object.keys(c.parts || {}).length} parts coloured by the STEP${nf ? `, ${nf} faces of their own colour` : ""}${bound ? `, ${bound} parts bound by you` : ""}; the rest their link's colour or grey. The own engine writes them; SolidCraft's export keeps its own.`;
+}
+function studioBody() {
+  const o = S.urdfOpts || (S.urdfOpts = { engine: "auto", chord: 0.1, collision: "parts", runner: "none", colors: true, detail: "normal" });
+  if (S.studioFolder == null) S.studioFolder = `${(S.spec && S.spec.name) || "robot"}_crafted`;
+  const chk = S.studioChk, j = S.job, r = j && j.state === "done" ? j.result : null;
+  if (!chk || chk.folder !== S.studioFolder) {   // (checked once a name: where it would go, and whether it may)
+    const f = S.studioFolder; S.studioChk = { folder: f, pending: true };
+    vw.api("/api/studio_check", { folder: f }).then((r) => { if (S.studioFolder === f) { S.studioChk = { ...r, folder: f }; if (S.dlg && S.dlg.kind === "studio") renderDialog(); } }).catch(() => {});
+  }
+  return [grp("Where", row(h("label", { class: "k" }, "examples /"), h("input", { type: "text", value: S.studioFolder, style: "flex: 1", onchange: (e) => { S.studioFolder = e.target.value.trim(); S.studioChk = null; renderDialog(); } })),
+      chk && !chk.pending ? h("div", { class: chk.ok ? "vw-hint" : "mc-bad" }, chk.ok ? `${chk.path}${chk.exists ? " (written by model-crafter before: replaced)" : " (new)"}` : chk.why) : h("div", { class: "vw-hint" }, "checking…"),
+      h("div", { class: "vw-hint" }, chk && chk.workspace ? `robot-studio's examples workspace: ${chk.workspace}` : "")),
+    grp("What is written", h("ul", { class: "dl-steps" }, h("li", {}, "project.yaml: the robot, and the STEP as its CAD model"), h("li", {}, "robot/: the URDF, its meshes (coloured), the robotnode config"),
+      h("li", {}, "cad_robot.json: the links, joints and masses (model-crafter's)")), h("div", { class: "vw-hint" }, "A folder model-crafter did not write is never touched.")),
+    grp("Options", row(h("label", { class: "k" }, "engine"), h("select", { onchange: (e) => { o.engine = e.target.value; } }, ...[["auto", "auto"], ["solidcraft", "SolidCraft (exact solids)"], ["own", "own (meshes)"]].map(([v, t]) => h("option", { value: v, selected: o.engine === v }, t)))),
+      row(h("label", { class: "vw-switch" }, h("input", { type: "checkbox", checked: o.colors !== false, onchange: (e) => { o.colors = e.target.checked; } }), " colours in the URDF"))),
+    simplifyOptions(o, false),
+    driveOptions(o),
+    row(h("button", { class: "vw-btn primary", disabled: !(chk && chk.ok) || (j && j.state === "running"), onclick: async () => {
+      S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
+      try { await api("/api/export", { ...o, studio: S.studioFolder }); } catch (e) { S.job = null; renderDialog(); }
+    } }, "Create the URDF and write the project")),
+    j && j.state === "running" ? h("div", { class: "vw-hint" }, `${fmt(j.elapsed || 0, 0)} s · ${j.log || "working…"}`) : null,
+    j && j.state === "failed" ? h("div", { class: "mc-bad" }, j.error) : null,
+    r ? grp("Result", h("div", { class: r.validation.ok ? "mc-ok" : "mc-bad" }, r.validation.ok ? `✓ every check passed (${r.validation.checks.length}) · ${r.mass_kg} kg` : "✗ some checks failed: see Create URDF"),
+      simplifyResult(r),
+      r.drive ? h("div", { class: "vw-hint" }, `simulator ${r.drive.simulator} · drives ${r.drive.actuator} · control ${r.drive.control} · kp ${r.drive.kp.map((x) => fmt(x, 0)).join(", ")} · kd ${r.drive.kd.map((x) => fmt(x, 2)).join(", ")}`) : null,
+      r.drive && r.drive.notes.length ? h("details", {}, h("summary", { class: "vw-hint" }, `${r.drive.notes.length} gains lowered for stability`), ...r.drive.notes.map((n) => h("div", { class: "vw-hint" }, n))) : null,
+      r.studio ? [h("div", {}, `Written: ${r.studio.path}${r.studio.replaced ? " (replaced)" : ""}`), h("div", { class: "vw-hint" }, "open it in robot-studio: ", h("code", {}, r.studio.open))] : h("div", { class: "vw-hint" }, "(that export was not to the studio)")) : null];
 }
 function editBody() {
   return [grp("In SolidCraft's editor (a new tab)", h("ol", { class: "dl-steps" },
@@ -721,6 +1104,70 @@ async function undoEdit() {
   await api("/api/edit_undo", {}); cue("Opening the version before the edit…");
 }
 
+// ================================================================ the joint simulator (server: sim.py; kinematics and gravity loads, 50 Hz)
+async function sim(op, extra = {}) {
+  try { S.sim = await vw.api("/api/sim", { op, ...extra }); } catch (e) { cue(String(e.message || e)); return; }
+  simLive(true);
+}
+function simSend(name, v) {   // (the newest target once the last one is taken)
+  (S.simWant || (S.simWant = {}))[name] = v;
+  if (S.simBusy) return;
+  S.simBusy = true;
+  (async () => { while (S.simWant && Object.keys(S.simWant).length) { const t = S.simWant; S.simWant = {}; try { await vw.api("/api/sim", { op: "target", targets: t }); } catch (e) { cue(String(e.message || e)); } } S.simBusy = false; })();   // (the positions come by the live events: a reply can be older)
+}
+const jfmt = (j, v) => (v == null ? "–" : `${fmt(v, j.unit === "mm" ? 1 : 1)}${j.unit === "mm" ? " mm" : "°"}`);
+function jointRow(j) {   // one joint: its name, a slider and a number for its target, where it is, its load against its effort
+  const lo = j.lo == null ? -180 : j.lo, hi = j.hi == null ? 180 : j.hi, k = S.spec.links.findIndex((L) => L.name === j.link);
+  const send = (v) => simSend(j.name, +v);
+  return h("div", { class: "jp-row", title: `${j.name} moves ${j.link}: ${jfmt(j, lo)} to ${jfmt(j, hi)}` },
+    h("span", { class: "jn", style: `color:${rgb(k)}`, onclick: () => goLink(k), title: "its link in the Robot navigator" }, j.name),
+    h("input", { type: "range", min: lo, max: hi, step: (hi - lo) / 1000 || 0.1, value: j.target, "data-jr": j.name,
+      oninput: (e) => { S.dragging = j.name; if (S.follow !== false) send(e.target.value); const n = document.querySelector(`[data-jn="${j.name}"]`); if (n) n.value = (+e.target.value).toFixed(1); },
+      onchange: (e) => { S.dragging = null; send(e.target.value); } }),
+    h("input", { type: "number", step: j.unit === "mm" ? "1" : "5", min: lo, max: hi, value: (+j.target).toFixed(1), "data-jn": j.name, title: `target (${j.unit})`, onchange: (e) => send(e.target.value) }),
+    h("span", { class: "jq", "data-jq": j.name, title: "where it is now" }, jfmt(j, j.q)),
+    loadView(h("div", { class: "jp-load", "data-jl": j.name }, h("span", {}, "load"), h("span", { class: "lb" }, h("span", {})), h("span", { class: "lt" }, "")), j));
+}
+function loadView(el, j) {   // a joint's load bar: its gravity load against its effort
+  const pc = j.load_pct, u = j.type === "prismatic" ? "N" : "N·m";
+  el.className = "jp-load" + (pc == null ? "" : pc > 100 ? " over" : pc > 70 ? " hot" : "");
+  el.querySelector(".lb span").style.width = `${Math.min(100, pc || 0)}%`;
+  el.querySelector(".lt").textContent = pc == null ? `${fmt(Math.abs(j.load), 2)} ${u} (no effort set)` : `${fmt(Math.abs(j.load), 2)} / ${j.effort} ${u} · ${fmt(pc, 0)} %${pc > 100 ? " overloaded" : ""}`;
+  el.title = "the torque (force) the joint needs to hold its links still against gravity, against its effort limit";
+  return el;
+}
+function simLive(force) {   // the live values without drawing the controls again (a slider being dragged keeps its place)
+  const st = S.sim; if (!st) return;
+  const running = st.running && st.joints.some((j) => Math.abs(j.q) > 1e-6 || Math.abs(j.target) > 1e-6) || (st.running && st.mode !== "idle");
+  $("simbar").hidden = !running || (S.dlg && S.dlg.kind === "joints");
+  $("simsay").textContent = st.mode === "sweep" ? `Sweeping the joints (${st.queue} steps left)` : st.overloaded.length ? `⚠ ${st.overloaded.join(", ")} overloaded` : st.moving ? "Joints moving" : "Joints moved";
+  for (const j of st.joints) {
+    for (const el of document.querySelectorAll(`[data-jq="${j.name}"]`)) el.textContent = jfmt(j, j.q);
+    if (S.dragging !== j.name) {
+      for (const el of document.querySelectorAll(`[data-jr="${j.name}"]`)) if (document.activeElement !== el) el.value = j.target;
+      for (const el of document.querySelectorAll(`[data-jn="${j.name}"]`)) if (document.activeElement !== el) el.value = (+j.target).toFixed(1);
+    }
+    for (const el of document.querySelectorAll(`[data-jl="${j.name}"]`)) loadView(el, j);
+  }
+  const sig = st.joints.map((j) => j.name + j.lo + j.hi).join("|");
+  if (S.dlg && S.dlg.kind === "joints" && (force || sig !== S.simSig) && !S.dragging) { S.simSig = sig; renderDialog(); }
+  const mark = $("simstate"); if (mark) mark.textContent = `${st.running ? (st.moving ? "moving" : "holding") : "stopped"} · ${st.mode}${st.queue ? ` (${st.queue} left)` : ""}`;
+}
+function jointsBody() {
+  const st = S.sim;
+  if (!st) return [h("div", { class: "vw-hint" }, "starting…")];
+  if (!st.joints.length) return [h("div", { class: "vw-hint" }, "No moving joints yet: Robot → Links from Sub-assemblies, then Joints from Axes.")];
+  return [grp("Joints", h("div", { class: "vw-hint", id: "simstate" }, ""), ...st.joints.map(jointRow),
+      row(h("label", { class: "vw-switch", title: "the joint follows the slider as it is dragged (off: it moves when the slider is let go)" }, h("input", { type: "checkbox", checked: S.follow !== false, onchange: (e) => { S.follow = e.target.checked; } }), " follow the slider"))),
+    grp("Motion", row(h("button", { class: "vw-btn small", onclick: () => sim("home") }, "Home"), h("button", { class: "vw-btn small", onclick: () => sim("sweep") }, "Sweep"),
+        h("button", { class: "vw-btn small", onclick: () => sim("random") }, "Random"), h("button", { class: "vw-btn small", onclick: () => sim("halt") }, "Stop"),
+        h("button", { class: "vw-btn small", title: "stop, and the parts back as built", onclick: () => sim("off") }, "As built")),
+      row(h("label", { class: "k" }, "speed"), h("input", { type: "range", min: "0.1", max: "3", step: "0.1", value: st.speed, style: "flex: 1", oninput: (e) => { $("simspd").textContent = `× ${(+e.target.value).toFixed(1)}`; }, onchange: (e) => sim("speed", { speed: +e.target.value }) }),
+        h("span", { class: "vw-hint", id: "simspd" }, `× ${(+st.speed).toFixed(1)}`)),
+      st.overloaded.length ? h("div", { class: "mc-bad" }, `⚠ ${st.overloaded.join(", ")}: the gravity load is above the effort limit here (raise the effort, or lighten the links)`) : null),
+    h("div", { class: "vw-hint" }, "A light simulator: each joint at its speed (the joint's velocity) with a smooth start and stop, in its limits; the parts move with their links; the load is what holds the links against gravity (masses from the meshes and materials). No dynamics, no contacts: for those, Create URDF and robot-studio (MuJoCo, Steel, Isaac Sim).")];
+}
+
 // ================================================================ the shell
 const ICONS = {
   explode: "M12 3v5M12 16v5M3 12h5M16 12h5M9 9h6v6H9z", axis: "M3 21 21 3M8 12a4 4 0 1 0 8 0 4 4 0 0 0-8 0", measure: "M3 17 17 3l4 4L7 21zM7 13l2 2M10 10l2 2M13 7l2 2",
@@ -734,6 +1181,19 @@ function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"), p = document.createElementNS("http://www.w3.org/2000/svg", "path");
   svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "#1f5fb8"); svg.setAttribute("stroke-width", "1.6");
   svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round"); p.setAttribute("d", ICONS[name] || ICONS.add); svg.append(p); return svg;
+}
+const VIEWNAME = { front: "Front", back: "Back", left: "Left", right: "Right", top: "Top", bottom: "Bottom", iso: "Iso", iso2: "Iso ↙" };
+function orient(name) {
+  cam("orient", { name, on: $("viewsel").checked && S.sel.length ? "sel" : "shown" });
+  $("viewname").textContent = VIEWNAME[name] || name;
+  for (const b of document.querySelectorAll("#viewmenu [data-view]")) b.classList.toggle("on", b.dataset.view === name);
+}
+function tintMode(m) {
+  S.tint = m;
+  document.querySelector('[data-cmd="colourlinks"]').classList.toggle("on", m === "links");
+  document.querySelector('[data-cmd="colourparts"]').classList.toggle("on", m === "colors");
+  view("tint", { mode: m || "off" });
+  cue(m === "colors" ? "The parts in their own colours, as the URDF will have them (the faces' own colours from the STEP are in the URDF, not drawn here)." : m === "links" ? "Each link's parts in its colour." : "Colours by kind.");
 }
 function shell() {
   const app = document.getElementById("vw-app");   // the ribbon over the whole width, the cue line under everything
@@ -755,7 +1215,11 @@ function shell() {
     open: () => openDialog("open"), edit: () => openDialog("edit"), explode: () => openDialog("explode"),
     fromsubs: linksFromSubs, autojoints: jointsFromAxes, newlink: () => newLink(S.sel),
     editlink: () => openDialog("link", S.openLink), editjoint: () => openDialog("joint", S.openLink),
-    colourlinks: () => { S.tint = !S.tint; document.querySelector('[data-cmd="colourlinks"]').classList.toggle("on", S.tint); view("tint", { on: S.tint }); },
+    axpick: () => axPickOn(!S.axPick),
+    joints: () => openDialog("joints"), simhome: () => sim("home"), simsweep: () => sim("sweep"), simrandom: () => sim("random"), simoff: () => sim("off"),
+    colourlinks: () => tintMode(S.tint === "links" || S.tint === true ? false : "links"),
+    colourparts: () => tintMode(S.tint === "colors" ? false : "colors"),
+    studio: () => openDialog("studio"),
     arrows: () => { const o = ["open", "all", "off"]; S.arrows = o[(o.indexOf(S.arrows) + 1) % 3]; arrowsSync(); cue(`Joint arrows: ${S.arrows === "open" ? "the open joint" : S.arrows === "all" ? "every joint" : "none"}.`); },
     measure: () => openDialog("measure"), mass: () => openDialog("mass"),
     tempaxes: () => { S.axAll = !S.axAll; document.querySelector('[data-cmd="tempaxes"]').classList.toggle("on", S.axAll); axLines(); },
@@ -764,12 +1228,27 @@ function shell() {
   };
   for (const b of document.querySelectorAll(".rb-big[data-cmd]")) b.addEventListener("click", () => { const f = cmd[b.dataset.cmd]; if (f) f(); });
   for (const b of document.querySelectorAll("#navbar [data-nav]")) b.addEventListener("click", () => nav(b.dataset.nav));
+  viewEl.append($("isobar"), $("exbar"), $("pickbar"), $("simbar"));
   for (const b of hud.querySelectorAll("[data-hud]")) b.addEventListener("click", () => {
     const v = b.dataset.hud;
-    if (v === "fit") zoom(S.shown); else if (v === "sel") S.sel.length && zoom(S.sel); else if (v === "hide") S.sel.length && hide(S.sel);
-    else if (v === "showall") showAll(); else if (v === "isolate") S.sel.length && isolate(S.sel);
+    if (v === "hide") S.sel.length ? hide(S.sel) : cue("Select parts to hide.");
+    else if (v === "showall") showAll(); else if (v === "isolate") toggleIsolate();
+    else if (v === "explode") S.dlg && S.dlg.kind === "explode" ? closeDialog(true) : openDialog("explode");
   });
-  if (vw.views) vw.views($("views"));
+  for (const b of hud.querySelectorAll("[data-cam]")) b.addEventListener("click", () => {
+    const v = b.dataset.cam;
+    if (v === "fit") cam("fit"); else if (v === "sel") S.sel.length ? cam("fit", { on: "sel" }) : cue("Select parts to zoom to.");
+    else cam("zoom", { factor: v === "zin" ? 0.75 : 1.33 });
+  });
+  const menu = $("viewmenu");
+  $("viewbtn").addEventListener("click", (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; });
+  document.addEventListener("click", (e) => { if (!e.target.closest(".hud-dd")) menu.hidden = true; });
+  for (const b of menu.querySelectorAll("[data-view]")) b.addEventListener("click", () => { orient(b.dataset.view); menu.hidden = true; });
+  for (const b of menu.querySelectorAll("[data-turn]")) b.addEventListener("click", () => (b.dataset.turn === "roll" ? cam("roll", { deg: 90 }) : cam("turn", { dir: b.dataset.turn, deg: 90 })));
+  $("isoexit").addEventListener("click", exitIsolate);
+  $("excollapse").addEventListener("click", () => exAnimate(0));
+  $("exquick").addEventListener("input", (e) => explodeTo(e.target.value));
+  $("exquick").addEventListener("change", () => S.exFit !== false && explodeTo(S.exA, S.exP, true));
   const sp = document.getElementById("vw-splitter"), body = document.body;   // (the panel is on the left: the shell's own drag assumes the right)
   if (sp) sp.addEventListener("pointerdown", (e) => {
     e.stopImmediatePropagation();
@@ -789,15 +1268,21 @@ document.addEventListener("DOMContentLoaded", () => {
   $("expand").addEventListener("click", () => { const walk = (n) => { for (const c of n.kids.values()) { S.open.add(c.key); walk(c); } }; walk(S.root); renderTree(); });
   $("collapse").addEventListener("click", () => { S.open = new Set(openKeys()); renderTree(); });
   for (const id of ["mind", "axsmall"]) $(id).addEventListener("change", loadAxes);
-  $("axshared").addEventListener("change", renderAxes);
-  $("axmode").addEventListener("change", () => { S.axMode = vw.seg($("axmode")); renderAxes(); });
-  $("axiso").addEventListener("click", () => { if (S.sel.length) { axMode("sel"); isolate(S.sel); } else cue("Select parts first: Isolate shows only them, with their axes."); });
+  $("axshared").addEventListener("change", () => { axIndex(); renderTree(); if (S.axPick) api("/api/axis_pick", { on: true, shared: $("axshared").checked }); });
+  $("axtree").addEventListener("change", renderTree);
   $("upfile").addEventListener("change", (e) => uploadStep(e.target.files[0]));
   vw.on("status", (d) => say(d.text, d.loaded ? "ok" : ""));
   vw.on("reloading", (d) => { S.loaded = false; say(`opening ${d.file}…`); cue(`Opening ${d.file}: reading and meshing (a few minutes for a new file).`); });
   vw.on("loaded", async (d) => { S.upsay = ""; if (d.report) S.report = { ...d.report, file: d.file }; await load(); if (d.report && S.dlg) renderDialog(); else if (d.report) cue(`Opened ${d.file}: ${d.report.kept} of the robot's parts carried over, ${d.report.lost.length} not found.`); });
   vw.on("edit", (d) => { S.editSay = d.log; S.editing = d.state === "running"; cue(d.log); if (S.dlg) renderDialog(); });
   vw.on("view", (d) => { const was = S.sel.join(","); viewSync(d); if (S.sel.join(",") !== was) { renderAll(); if (S.sel.length === 1) reveal(S.sel[0]); } });
+  vw.on("axis_picked", axisPicked);
+  vw.on("colors", () => loadColours());
+  vw.on("sim", (d) => { const was = S.sim && S.sim.running; S.sim = d; simLive(); if (S.nav === "robot" && !S.dragging && was !== d.running) renderLinkCard(); });
+  $("simpanel").addEventListener("click", () => openDialog("joints"));
+  $("simhome").addEventListener("click", () => sim("home"));
+  $("simoff").addEventListener("click", () => sim("off"));
+  $("pickdone").addEventListener("click", () => axPickOn(false));
   vw.on("picked", (d) => {
     const L = S.spec.links[d.link]; if (!L) return;
     if (d.joint) L.joint = d.joint;
@@ -805,15 +1290,21 @@ document.addEventListener("DOMContentLoaded", () => {
     S.pickSay = inf.kind === "cylinder" ? `picked: a bore or shaft Ø ${fmt(inf.radius_mm * 2)} mm, ${inf.faces} face${inf.faces > 1 ? "s" : ""}` : inf.kind === "plane" ? `picked: a flat flange (${inf.faces} face${inf.faces > 1 ? "s" : ""})` : "no bore, shaft or flange in these faces: click others";
     cue(S.pickSay); renderRobotNav(); if (S.dlg) renderDialog();
   });
-  vw.on("job", (d) => { S.job = d; if (d.state === "done") S.jobSig = S.exportSig || specSig(); renderFlow(); if (S.dlg && S.dlg.kind === "urdf") renderDialog(); if (d.state !== "running") cue(d.state === "done" ? (d.result.validation.ok ? "The URDF passed every check: the robot folder is written." : "Some checks failed: see Create URDF.") : `Export failed: ${d.error}`); });
+  vw.on("job", (d) => { S.job = d; if (d.state === "done") S.jobSig = S.exportSig || specSig(); renderFlow(); if (S.dlg && (S.dlg.kind === "urdf" || S.dlg.kind === "studio")) renderDialog(); if (d.state !== "running") cue(d.state === "done" ? (d.result.validation.ok ? "The URDF passed every check: the robot folder is written." : "Some checks failed: see Create URDF.") : `Export failed: ${d.error}`); });
   document.addEventListener("keydown", (e) => {
     const t = e.target; if (t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) || e.altKey || !S.loaded) return;
     const k = e.key.toLowerCase();
-    if (k === "escape") { closeMenu(); if (S.mode && S.mode.startsWith("jax")) pickFaces(null); else if (S.dlg) closeDialog(false); else if (S.sel.length) select([]); return; }
+    if (k === "escape") { closeMenu(); $("viewmenu").hidden = true; if (S.mode && S.mode.startsWith("jax")) pickFaces(null); else if (S.axPick && !(S.dlg && S.dlg.kind === "joint")) axPickOn(false); else if (S.dlg) closeDialog(false); else if (S.sel.length) select([]); else if (S.isolated) exitIsolate(); return; }
     if (k === "enter" && S.dlg) { e.preventDefault(); closeDialog(true); return; }
     if (e.ctrlKey || e.metaKey) { if (k === "a" && t.closest && t.closest("#tree")) { e.preventDefault(); select(S.parts.filter(visible).map((p) => p.id)); } return; }
     if (k === "h" && e.shiftKey) { e.preventDefault(); showAll(); } else if (k === "h" && S.sel.length) { e.preventDefault(); hide(S.sel); }
-    else if (k === "i" && S.sel.length) { e.preventDefault(); isolate(S.sel); } else if (k === "f") { e.preventDefault(); zoom(S.sel.length ? S.sel : S.shown); }
+    else if (k === "i") { e.preventDefault(); toggleIsolate(); } else if (k === "f") { e.preventDefault(); cam("fit"); }
+    else if (k === "z" && S.sel.length) { e.preventDefault(); cam("fit", { on: "sel" }); }
+    else if (k === "+" || k === "=") { e.preventDefault(); cam("zoom", { factor: 0.75 }); } else if (k === "-") { e.preventDefault(); cam("zoom", { factor: 1.33 }); }
+    else if (k === " ") { e.preventDefault(); $("viewmenu").hidden = !$("viewmenu").hidden; }
+    else if (k === "e") { e.preventDefault(); openDialog("explode"); }
+    else if (/^[1-7]$/.test(k)) { e.preventDefault(); orient(["front", "back", "left", "right", "top", "bottom", "iso"][+k - 1]); }
+    else if (k.startsWith("arrow")) { e.preventDefault(); cam("turn", { dir: k.slice(5), deg: e.shiftKey ? 90 : 15 }); }
   });
   load();
 });

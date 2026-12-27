@@ -539,6 +539,11 @@ class PartsView:
         self.see_through = False   # the parts not chosen drawn faint (the chosen ones solid)
         self.axis_handles: list = []   # the robot builder's joint axes (arrows)
         self.cand_handles: list = []   # the detected axes (the axis viewer's lines)
+        self.poses: dict[int, np.ndarray] = {}   # the joint simulator: each part's 4x4 pose (as built: none)
+        import threading
+
+        self.draw_lock = threading.RLock()   # (the simulator's thread and the page's requests both redraw the axes)
+        self._sent: dict[int, tuple] = {}
 
     def explode(self, groups: dict, amount: float, parts: float = 0.0, parents: dict | None = None, axes: dict | None = None,
                 own: dict | None = None, by: str = "subs") -> dict:
@@ -601,8 +606,15 @@ class PartsView:
                 o = (own or {}).get(pid)
                 mine = amount * np.asarray(o[0], float) * float(o[1]) if o is not None else parts * (pc[pid] - mid[g])
                 self.offsets[pid] = tuple(float(x) for x in shift[g] + mine)
-        for pid, h in self.handles.items():
-            h.position = self.offsets.get(pid, (0.0, 0.0, 0.0))
+        with self.server.atomic():   # (one batch, and only the parts that move: a slider sends many of these)
+            for pid, h in self.handles.items():
+                wxyz, pos = self._pose_of(pid)
+                key = tuple(round(x, 6) for x in wxyz + pos)
+                if self._sent.get(pid) != key:
+                    h.wxyz, h.position = wxyz, pos
+                    self._sent[pid] = key
+            self.show_candidates(None)   # the axes and the joints' arrows move with their parts
+        self.show_axes(None)
         return dict(self.explode_state)
 
     def load(self, folder: Path) -> None:
@@ -683,8 +695,9 @@ class PartsView:
         v, f = self.npz[f"v{pid}"], self.npz[f"f{pid}"]
         if getattr(self, "group", None) is None:
             self.group = self.server.scene.add_frame("/cadparts", show_axes=False, visible=not getattr(self, "sim_view", False))
+        wxyz, pos = self._pose_of(pid)
         h = self.server.scene.add_mesh_simple(f"/cadparts/p{pid}", v, f, color=self._color(pid), side="double", flat_shading=False,
-                                              position=self.offsets.get(pid, (0.0, 0.0, 0.0)), opacity=self._opacity(pid))
+                                              position=pos, wxyz=wxyz, opacity=self._opacity(pid))
         h.on_click(lambda e, _p=pid: self._clicked(_p, e))
         self.handles[pid] = h
 
@@ -708,29 +721,131 @@ class PartsView:
         bb = np.array([p["bbox_mm"] for p in self.info["parts"]], float) * 1e-3
         return max(float(np.linalg.norm(bb[:, 3:].max(0) - bb[:, :3].min(0))), 0.05)
 
-    def show_candidates(self, items: list[dict]) -> None:
-        """The axis viewer's axes as lines along their bores (a little longer): [{axis, origin_mm, length_mm, label, active}]."""
+    def _pose_of(self, pid: int):
+        """(wxyz, position) of a part's mesh: its simulated pose, or its exploded-view shift, or as built."""
+        T = self.poses.get(pid)
+        if T is None:
+            return (1.0, 0.0, 0.0, 0.0), tuple(float(x) for x in self.offsets.get(pid, (0.0, 0.0, 0.0)))
+        import viser.transforms as tf
+
+        return tuple(float(x) for x in tf.SO3.from_matrix(T[:3, :3]).wxyz), tuple(float(x) for x in T[:3, 3])
+
+    def placement(self, pid: int) -> np.ndarray:
+        """A part's 4x4 placement where it is drawn (simulated pose, or exploded shift; identity as built)."""
+        T = self.poses.get(int(pid))
+        if T is not None:
+            return T
+        T = np.eye(4)
+        T[:3, 3] = self.offsets.get(int(pid), (0.0, 0.0, 0.0))
+        return T
+
+    def _placements(self, parts) -> list:
+        """The distinct placements (4x4) of the parts an axis or a joint belongs to: [identity] as built. An axis through parts that
+        are apart (exploded, or moved by a joint) is drawn once in each of them (at most 6 places)."""
+        if (not self.offsets and not self.poses) or not parts:
+            return [np.eye(4)]
+        seen = {}
+        for pid in parts:
+            T = self.placement(pid)
+            seen.setdefault(tuple(np.round(T[:3, :].ravel() * 2000).astype(int)), T)
+        return list(seen.values())[:6]
+
+    def set_poses(self, poses: dict | None, axes: bool = True) -> None:
+        with self.draw_lock:
+            self._set_poses(poses, axes)
+
+    def _set_poses(self, poses: dict | None, axes: bool = True) -> None:
+        """The joint simulator's part poses ({part id: 4x4}; None: as built); only the parts that moved are sent."""
+        import viser.transforms as tf
+
+        memo: dict = {}   # (the parts of one link share one pose: its quaternion worked out once)
+        self.poses = {}
+        for k, v in (poses or {}).items():
+            if id(v) not in memo:
+                memo[id(v)] = np.asarray(v, float)
+            self.poses[int(k)] = memo[id(v)]
+        keyed: dict = {}
+        for T in memo.values():
+            wxyz = tuple(float(x) for x in tf.SO3.from_matrix(T[:3, :3]).wxyz)
+            keyed[id(T)] = (wxyz, tuple(float(x) for x in T[:3, 3]))
+        ident = ((1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        with self.server.atomic():
+            for pid, h in list(self.handles.items()):
+                T = self.poses.get(pid)
+                wxyz, pos = keyed[id(T)] if T is not None else (ident if not self.offsets else self._pose_of(pid))
+                key = tuple(round(x, 6) for x in wxyz + pos)
+                if self._sent.get(pid) != key:
+                    h.wxyz, h.position = wxyz, pos
+                    self._sent[pid] = key
+            if axes:
+                self.show_candidates(None)
+                self.show_axes(None)
+
+    @staticmethod
+    def _tube(p0, p1, r: float, n: int = 8):
+        """A thin open prism from p0 to p1 (vertices, faces): an axis's clickable body (lines cannot be clicked)."""
+        a = p1 - p0
+        a = a / (np.linalg.norm(a) or 1.0)
+        e1 = np.cross(a, [1.0, 0, 0] if abs(a[0]) < 0.9 else [0, 1.0, 0])
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(a, e1)
+        ring = [r * (np.cos(t) * e1 + np.sin(t) * e2) for t in np.linspace(0, 2 * np.pi, n, endpoint=False)]
+        v = np.array([p0 + q for q in ring] + [p1 + q for q in ring], np.float32)
+        f = np.array([f for k in range(n) for f in ((k, (k + 1) % n, n + k), ((k + 1) % n, n + (k + 1) % n, n + k))], np.uint32)
+        return v, f
+
+    def axis_clicked(self, i, event) -> None:
+        """A drawn axis clicked in the 3D view (its index in the axis list): the app's to handle."""
+
+    def show_candidates(self, items: list[dict] | None = None) -> None:
+        with self.draw_lock:
+            self._show_candidates(items)
+
+    def _show_candidates(self, items: list[dict] | None = None) -> None:
+        """The axis viewer's axes as lines along their bores (a little longer): [{axis, origin_mm, length_mm, label, active, parts}];
+        None draws the last ones again (after an explosion: the lines move with their parts)."""
+        if items is None:
+            items = getattr(self, "cand_items", [])
+        self.cand_items = list(items)
         for h in getattr(self, "cand_handles", []):
             h.remove()
         self.cand_handles = []
         if not items or not self.info:
             return
         size = self._size()
-        for k, it in enumerate(items):
+        n = 0
+        for it in items:
             a = np.asarray(it.get("axis") or [0, 0, 1], float)
             if np.linalg.norm(a) < 1e-9:
                 continue
             a = a / np.linalg.norm(a)
-            c = np.asarray(it.get("origin_mm") or [0, 0, 0], float) * 1e-3
             half = max(float(it.get("length_mm") or 0) * 1e-3 / 2 + size * 0.04, size * 0.06)
             col = (220, 30, 60) if it.get("active") else (20, 170, 200)
-            self.cand_handles.append(self.server.scene.add_line_segments(f"/cadparts/cax{k}", np.array([[c - a * half, c + a * half]]), colors=col,
-                                                                         line_width=5.0 if it.get("active") else 2.5))
-            if it.get("label"):
-                self.cand_handles.append(self.server.scene.add_label(f"/cadparts/cax{k}_l", str(it["label"]), position=tuple(c + a * half)))
+            a0 = a
+            for j, T in enumerate(self._placements(it.get("parts"))):
+                c = T[:3, :3] @ (np.asarray(it.get("origin_mm") or [0, 0, 0], float) * 1e-3) + T[:3, 3]
+                a = T[:3, :3] @ a0
+                self.cand_handles.append(self.server.scene.add_line_segments(f"/cadparts/cax{n}", np.array([[c - a * half, c + a * half]]), colors=col,
+                                                                             line_width=5.0 if it.get("active") else 2.5))
+                if it.get("i") is not None:   # a faint tube round the line: what a click hits
+                    v, f = self._tube(c - a * half, c + a * half, size * (0.006 if it.get("active") else 0.0045))
+                    t = self.server.scene.add_mesh_simple(f"/cadparts/cax{n}_t", v, f, color=col, opacity=0.35, side="double", cast_shadow=False, receive_shadow=False)
+                    t.on_click(lambda e, _i=int(it["i"]): self.axis_clicked(_i, e))
+                    self.cand_handles.append(t)
+                if it.get("label") and j == 0:
+                    self.cand_handles.append(self.server.scene.add_label(f"/cadparts/cax{n}_l", str(it["label"]), position=tuple(c + a * half)))
+                n += 1
 
-    def show_axes(self, items: list[dict]) -> None:
-        """The robot builder's joint axes as arrows: [{axis, origin_mm, label, active}]; [] removes them."""
+    def show_axes(self, items: list[dict] | None = None) -> None:
+        with self.draw_lock:
+            self._show_axes(items)
+
+    def _show_axes(self, items: list[dict] | None = None) -> None:
+        """The robot builder's joint axes as arrows: [{axis, origin_mm, label, active, parts}]; [] removes them; None draws the
+        last ones again. In the exploded view an arrow moves with its link (the mean shift of `parts`)."""
+        if items is None:
+            items = getattr(self, "axis_items", [])
+        self.axis_items = list(items)
         for h in self.axis_handles:
             h.remove()
         self.axis_handles = []
@@ -738,11 +853,30 @@ class PartsView:
             return
         size = self._size()
         for k, it in enumerate(items):
+            if it.get("R") is not None:   # a link's frame: x red, y green, z blue (with its link, like the arrows)
+                R = np.asarray(it["R"], float)
+                c = np.asarray(it.get("origin_mm") or [0, 0, 0], float) * 1e-3
+                if (self.poses or self.offsets) and it.get("parts"):
+                    T = self.placement(it["parts"][0])
+                    c, R = T[:3, :3] @ c + T[:3, 3], T[:3, :3] @ R
+                ln = size * 0.12
+                for i, col in enumerate(((230, 50, 50), (40, 170, 70), (50, 100, 235))):
+                    self.axis_handles.append(self.server.scene.add_line_segments(
+                        f"/cadparts/frame{k}_{i}", np.array([[c, c + R[:, i] * ln]]), colors=col, line_width=5.0))
+                    self.axis_handles.append(self.server.scene.add_label(f"/cadparts/frame{k}_{i}l", "xyz"[i], position=tuple(c + R[:, i] * ln * 1.08)))
+                if it.get("label"):
+                    self.axis_handles.append(self.server.scene.add_label(f"/cadparts/frame{k}_l", str(it["label"]), position=tuple(c - R[:, 2] * ln * 0.25)))
+                continue
             a = np.asarray(it.get("axis") or [0, 0, 1], float)
             if np.linalg.norm(a) < 1e-9:
                 continue
             a = a / np.linalg.norm(a)
             c = np.asarray(it.get("origin_mm") or [0, 0, 0], float) * 1e-3
+            if self.poses and it.get("parts"):   # (moved by the joints: with its link)
+                T = self.placement(it["parts"][0])
+                c, a = T[:3, :3] @ c + T[:3, 3], T[:3, :3] @ a
+            elif self.offsets and it.get("parts"):
+                c = c + np.mean([np.asarray(self.offsets.get(int(p), (0.0, 0.0, 0.0)), float) for p in it["parts"]], axis=0)
             col = (235, 90, 30) if it.get("active") else (60, 160, 230)
             ln = size * (0.22 if it.get("active") else 0.14)
             segs = [[c - a * ln * 0.5, c]] + self._arrow(c + a * ln, a, ln, ln * 2.2)   # (the head: 15 % of the arrow)
@@ -1489,6 +1623,7 @@ class PartsView:
             h.remove()
         self.handles, self.shown, self.selected = {}, [], []
         self.offsets, self.explode_state = {}, {"amount": 0.0, "parts": 0.0, "by": "subs"}
+        self.poses, self._sent = {}, {}
         self.tint, self.see_through = {}, False
         self.show_axes([])
         self.show_candidates([])

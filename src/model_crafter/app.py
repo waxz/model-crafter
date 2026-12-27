@@ -45,7 +45,7 @@ import numpy as np
 
 from model_crafter import export as ex
 from model_crafter import solidcraft
-from model_crafter.model import Model, auto_joints, clean_name, links_from_subs, materials, new_joint
+from model_crafter.model import Model, auto_joints, clean_frame, clean_name, clean_tip, links_from_subs, materials, new_joint
 
 WEB = Path(__file__).resolve().parent / "web"
 REPO = Path(__file__).resolve().parents[2]
@@ -108,8 +108,14 @@ def _webui_class():
             return self
 
     return UI
+
+
+HEX = re.compile(r"#[0-9a-fA-F]{6}")   # a colour bound to a part or a link
 LINK_RGB = [(70, 120, 220), (230, 120, 50), (60, 170, 100), (200, 70, 150), (215, 180, 40), (50, 180, 195), (140, 100, 215), (175, 120, 80),
             (110, 150, 50), (225, 80, 90)]
+# the standard views (Z up, as STEP assemblies mostly are): the direction from the parts to the camera, the camera's up
+VIEWS = {"front": ((0, -1, 0), (0, 0, 1)), "back": ((0, 1, 0), (0, 0, 1)), "left": ((-1, 0, 0), (0, 0, 1)), "right": ((1, 0, 0), (0, 0, 1)),
+         "top": ((0, 0, 1), (0, 1, 0)), "bottom": ((0, 0, -1), (0, -1, 0)), "iso": ((1, -1, 0.8), (0, 0, 1)), "iso2": ((-1, -1, 0.8), (0, 0, 1))}
 
 
 class _Scene:   # what PartsView needs of a scene: the viser server, and a switch for other objects (none here)
@@ -138,6 +144,16 @@ def _view_class():
             super()._joint_overlay(key)
             self.app.faces_picked(key)
 
+        def axis_clicked(self, i, event):
+            self.app.axis_picked(i, None, event, "axis")
+
+        def _clicked(self, pid, event):
+            if self.app.axis_pick and self.mode is None:   # picking an axis: a click on a part takes its axis nearest the click
+                self.hits += 1
+                self.app.axis_from_click(pid, event)
+                return
+            super()._clicked(pid, event)
+
     return View
 
 
@@ -159,8 +175,15 @@ class Crafter:
         self.loaded = False
         self.job = {"state": "idle"}
         self.tint_on = False
+        self.step_colors = None   # the STEP's colours (step_colors.py), read after the file
         self.arrows = "open"
         self.open_link = 0
+        self.pre_iso = None   # the parts shown before Isolate (Exit Isolation shows them again)
+        self.sim = None   # the joint simulator (sim.JointSim), made on its first use
+        self._mass_cache: dict = {}
+        self.axis_pick = False   # a click on a part picks its axis nearest the click (instead of selecting the part)
+        self.axis_shared = True
+        self.last_axes: list = []
         self._routes()
         threading.Thread(target=self._load, daemon=True).start()
         threading.Thread(target=self._watch, daemon=True).start()
@@ -185,9 +208,12 @@ class Crafter:
             with self.lock:
                 self.model = m
                 self.view.load(m.cache)
+                self.pre_iso = None
                 self.view.show([p["id"] for p in m.parts if p["id"] in m.meshed], isolate=False, frame=True)
                 self.loaded = True
                 self._stamp = self._file_stamp(m.step)
+            self.step_colors = None
+            threading.Thread(target=self._read_colors, daemon=True).start()
             self.draw_tint()
             self.draw_arrows()
             self._say(f"{len(m.parts)} parts")
@@ -211,6 +237,9 @@ class Crafter:
             raise self.ApiError(f"not a STEP file: {step}")
         if self.job.get("state") == "running":
             raise self.ApiError("an export is running: open it when it is done")
+        self.sim_off()
+        self.sim = None
+        self._mass_cache = {}
         self.loaded = False
         self._say(f"opening {step.name}")
         self.ui.publish("reloading", {"file": step.name})
@@ -295,7 +324,9 @@ class Crafter:
     # ---------------------------------------------------------------- the view
     def view_state(self) -> dict:
         v = self.view
-        return {"selected": list(v.selected), "shown": list(v.shown), "mode": v.mode, "see_through": v.see_through}
+        ex = v.explode_state
+        return {"selected": list(v.selected), "shown": list(v.shown), "mode": v.mode, "see_through": v.see_through,
+                "isolated": self.pre_iso is not None, "exploded": bool(ex.get("amount") or ex.get("parts"))}
 
     def publish_view(self) -> None:
         self.ui.publish("view", self.view_state())
@@ -316,12 +347,44 @@ class Crafter:
         self.ui.publish("picked", out)
 
     def draw_tint(self) -> None:
+        """The parts' colours in the 3D view: by link (tint_on == "links" or True), the parts' own (bound, the STEP's, the link's:
+        "colors"), or by kind (off)."""
         tint = {}
-        if self.tint_on:
+        if self.tint_on in (True, "links"):
             for k, L in enumerate(self.model.spec["links"]):
                 for pid in L["parts"]:
                     tint[pid] = LINK_RGB[k % len(LINK_RGB)]
+        elif self.tint_on == "colors":
+            for pid, hx in self.part_hex().items():
+                tint[pid] = tuple(int(hx[k:k + 2], 16) for k in (1, 3, 5))
         self.view.set_tint(tint)
+
+    def part_hex(self) -> dict:
+        """{part id: #rrggbb}: every part's colour as the URDF will have it (a part in no link: the STEP's)."""
+        from model_crafter.model import part_colors
+
+        step = self.step_colors or {}
+        out = {pid: (c.get("hex") or "#b4b9c3") for pid, c in step.items()}
+        out.update({pid: c["hex"] for pid, c in part_colors(self.model, self.model.spec, step).items()})
+        return out
+
+    def _read_colors(self) -> None:
+        try:
+            self.step_colors = self.model.step_colors(log=self._say)
+        except Exception as e:  # noqa: BLE001
+            self.step_colors = {}
+            self._say(f"the STEP's colours not read: {e}")
+        self.ui.publish("colors", self.colors_state())
+        if self.tint_on == "colors":
+            self.draw_tint()
+
+    def colors_state(self) -> dict:
+        step = self.step_colors
+        if step is None:
+            return {"ready": False}
+        return {"ready": True, "parts": {str(k): v["hex"] for k, v in step.items() if v.get("hex")},
+                "faces": {str(k): len(v["faces"]) for k, v in step.items() if v.get("faces")},
+                "face_colors": sorted({h for v in step.values() for h in v["faces"].values()})}
 
     def draw_arrows(self) -> None:
         items = []
@@ -330,8 +393,216 @@ class Crafter:
             if not L.get("parent") or not J or J.get("type") == "fixed":
                 continue
             if self.arrows == "all" or (self.arrows == "open" and k == self.open_link):
-                items.append({"axis": J["axis"], "origin_mm": J["origin_mm"], "label": J["name"], "active": k == self.open_link})
+                items.append({"axis": J["axis"], "origin_mm": J["origin_mm"], "label": J["name"], "active": k == self.open_link, "parts": L["parts"]})
+        items += self.frame_items()
         self.view.show_axes(items)
+
+    def frame_items(self) -> list:
+        """The open link's frame (and the end effector's, when the open link is the tip), drawn when frames are on."""
+        from model_crafter.frames import chain_end, frame_matrix
+
+        spec, out = self.model.spec, []
+        if not getattr(self, "frames_on", True) or not (0 <= self.open_link < len(spec["links"])):
+            return out
+        L = spec["links"][self.open_link]
+        at = (L["joint"] or {}).get("origin_mm") if L.get("parent") else (spec.get("origin_mm") or [0, 0, 0])
+        try:
+            R = frame_matrix(L["frame"], L.get("joint")) if L.get("frame") else frame_matrix(spec["links"][0].get("frame"))
+        except ValueError:
+            return out
+        out.append({"R": R.tolist(), "origin_mm": at, "label": f"{L['name']} frame", "parts": L["parts"]})
+        tip = spec.get("tip") or {}
+        if (tip.get("link") or chain_end(spec)) == L["name"] and (tip.get("point_mm") is not None or tip.get("frame")):
+            Rt = frame_matrix(tip["frame"]) if tip.get("frame") else R
+            out.append({"R": Rt.tolist(), "origin_mm": tip.get("point_mm") if tip.get("point_mm") is not None else at, "label": "tcp", "parts": L["parts"]})
+        return out
+
+    # ---------------------------------------------------------------- the robot's links and the joint simulator
+    def part_links(self) -> dict:
+        """{part id: link name}: a part in no link (a screw left out) goes with the link holding most of its own assembly's parts."""
+        links = self.model.spec["links"]
+        groups = {pid: L["name"] for L in links for pid in L["parts"]}
+        votes: dict = {}
+        for p in self.model.parts:
+            if p["id"] in groups:
+                v = votes.setdefault(p.get("group", ""), {})
+                v[groups[p["id"]]] = v.get(groups[p["id"]], 0) + 1
+        for p in self.model.parts:
+            if p["id"] not in groups:
+                g, v = p.get("group", ""), None
+                while v is None:
+                    v = votes.get(g)
+                    if not g:
+                        break
+                    g = g.rsplit("/", 1)[0].rstrip() if "/" in g else ""
+                groups[p["id"]] = max(v, key=v.get) if v else "(none)"
+        return groups
+
+    def link_masses(self) -> dict:
+        """{link: (kg, centre of mass m, as built)} from the meshes and each link's material or typed mass (kept per link)."""
+        from model_crafter import urdf_builder as ub
+
+        z, rho, out = self.model.meshes(), materials(), {}
+        for L in self.model.spec["links"]:
+            key = (tuple(L["parts"]), L.get("material"), L.get("mass_kg"))
+            if self._mass_cache.get(L["name"], (None,))[0] != key:
+                ids = [i for i in L["parts"] if f"v{i}" in z.files]
+                if ids:
+                    m, com, *_ = ub.inertial([(z[f"v{i}"].astype(float), z[f"f{i}"]) for i in ids], rho.get(L.get("material") or "", 2700.0), L.get("mass_kg") or None)
+                    val = (float(m), [float(x) for x in com])
+                else:
+                    val = (0.0, [0.0, 0.0, 0.0])
+                self._mass_cache[L["name"]] = (key, val)
+            out[L["name"]] = self._mass_cache[L["name"]][1]
+        return out
+
+    def _sim_poses(self, T: dict, axes: bool) -> None:
+        pl = self.sim_parts
+        poses = {pid: T[n] for pid, n in pl.items() if n in T and not np.allclose(T[n], np.eye(4), atol=1e-9)}
+        self.view.set_poses(poses, axes=axes)
+
+    def sim_on(self) -> None:
+        from model_crafter.sim import JointSim
+
+        if self.view.offsets:   # the parts as built first (no explosion)
+            self.view.explode({}, 0.0)
+        self.sim_parts = self.part_links()
+        if self.sim is None:
+            self.sim = JointSim(self.model.spec, self.link_masses(), self._sim_poses, lambda st: self.ui.publish("sim", st))
+        else:
+            self.sim.rebuild(self.model.spec, self.link_masses())
+        self.sim.start()
+
+    def sim_off(self, as_built: bool = True) -> None:
+        """The simulator stopped; the parts back as built (its joints at 0 next time)."""
+        if self.sim is not None:
+            self.sim.stop()
+            if as_built:
+                for j in self.sim.joints:
+                    j["q"] = j["target"] = j["v"] = 0.0
+                self.sim.mode = "idle"
+        if self.view.poses:
+            self.view.set_poses(None)
+        if self.sim is not None:
+            self.ui.publish("sim", self.sim.state())
+
+    def _sim_sync(self) -> None:
+        """The robot changed: the running simulator takes the new chain (its joints kept by name)."""
+        if self.sim is not None and self.sim.running:
+            self.sim_parts = self.part_links()
+            self.sim.rebuild(self.model.spec, self.link_masses())
+            self._sim_poses(self.sim.poses(), True)
+            self.ui.publish("sim", self.sim.state())
+
+    # ---------------------------------------------------------------- an axis picked in the 3D view
+    def axis_picked(self, i, pid, event, via: str, dist=None) -> None:
+        sp = getattr(event, "screen_pos", None)
+        self.ui.publish("axis_picked", {"i": i, "part": pid, "via": via, "dist_mm": None if dist is None else round(dist * 1000, 2),
+                                        "screen": list(sp) if sp else None})
+
+    def axis_from_click(self, pid: int, event) -> None:
+        """The axis nearest the click's ray, among those of the parts shown (where they are drawn: moved by the exploded view);
+        the clicked part's own axes count as 40 % nearer. Nearest: the distance between the two lines, plus how far past the
+        axis's ends the nearest point lies. None when the nearest is further than 6 % of what is shown (a click far from any)."""
+        o, d = np.asarray(event.ray_origin, float), np.asarray(event.ray_direction, float)
+        d = d / (np.linalg.norm(d) or 1.0)
+        shown = set(self.view.shown)
+        box = self._box(list(shown) or [pid])
+        reach = 0.06 * float(np.linalg.norm(box[1] - box[0])) if box else 0.03
+        best = None
+        for a in self.last_axes:
+            mine = pid in a["parts"]
+            if (self.axis_shared and len(a["parts"]) < 2) or not (mine or any(i in shown for i in a["parts"])):
+                continue
+            host = pid if mine else next(i for i in a["parts"] if i in shown)
+            P = self.view.placement(host)
+            c = P[:3, :3] @ (np.asarray(a["origin_mm"], float) * 1e-3) + P[:3, 3]
+            u = P[:3, :3] @ np.asarray(a["axis"], float)
+            u = u / (np.linalg.norm(u) or 1.0)
+            w0, bb = c - o, float(np.dot(u, d))
+            dd, e, den = float(np.dot(u, w0)), float(np.dot(d, w0)), 1.0 - bb * bb
+            s_, t_ = (0.0, e) if den < 1e-9 else ((bb * e - dd) / den, (e - bb * dd) / den)
+            dist = float(np.linalg.norm(w0 + s_ * u - t_ * d)) + max(0.0, abs(s_) - float(a.get("length_mm") or 0) * 1e-3 / 2)
+            score = dist * (0.6 if mine else 1.0)
+            if best is None or score < best[0]:
+                best = (score, a["i"], dist)
+        if best is not None and best[2] > reach:
+            best = None
+        self.axis_picked(best[1] if best else None, pid, event, "part", best[2] if best else None)
+
+    # ---------------------------------------------------------------- the camera
+    def _box(self, ids):
+        """The box (m) round the parts `ids` where they are drawn (moved by the exploded view)."""
+        lo, hi = [], []
+        for i in ids:
+            p = self.model.part(i)
+            if not p or not p.get("bbox_mm"):
+                continue
+            b = np.asarray(p["bbox_mm"], float) * 1e-3
+            P = self.view.placement(i)
+            corners = np.array([[x, y, z] for x in (b[0], b[3]) for y in (b[1], b[4]) for z in (b[2], b[5])]) @ P[:3, :3].T + P[:3, 3]
+            lo.append(corners.min(0))
+            hi.append(corners.max(0))
+        if not lo:
+            return None
+        return np.min(lo, axis=0), np.max(hi, axis=0)
+
+    def _cam(self):
+        cl = list(self.view.server.get_clients().values())
+        if cl:
+            c = cl[0].camera
+            return np.asarray(c.position, float), np.asarray(c.look_at, float), np.asarray(c.up_direction, float), float(getattr(c, "fov", 0.9) or 0.9)
+        cam = self.view.server.initial_camera
+        return np.asarray(cam.position, float), np.asarray(cam.look_at, float), np.array([0.0, 0.0, 1.0]), 0.9
+
+    def aim(self, ids, name: str = "keep") -> None:
+        """The camera on the parts `ids`, from the view `name` (VIEWS) or, with "keep", from where it looks now, at a distance
+        that fits them in."""
+        box = self._box(ids) if ids else None
+        if box is None:
+            return
+        lo, hi = box
+        c, r = (lo + hi) / 2, max(float(np.linalg.norm(hi - lo)) / 2, 0.02)
+        pos, at, up, fov = self._cam()
+        if name == "keep":
+            d = pos - at
+            d = d / np.linalg.norm(d) if np.linalg.norm(d) > 1e-9 else np.array(VIEWS["iso"][0], float)
+        else:
+            d, up = np.asarray(VIEWS[name][0], float), np.asarray(VIEWS[name][1], float)
+            d = d / np.linalg.norm(d)
+        dist = r / np.sin(min(max(fov, 0.3), 2.5) / 2) * 1.05
+        self.ui.set_camera(tuple(c + d * dist), tuple(c), up=tuple(up))
+        cam = self.view.server.initial_camera
+        cam.position, cam.look_at = tuple(c + d * dist), tuple(c)
+
+    def nudge(self, op: str, way: str, deg: float, factor: float) -> None:
+        """Turn the camera about the point it looks at (left, right: about the up direction; up, down: about its own right),
+        roll it, or zoom (factor < 1: closer)."""
+        pos, at, up, _ = self._cam()
+        v = pos - at
+        if op == "zoom":
+            self.ui.set_camera(tuple(at + v * max(0.05, min(factor, 20.0))), tuple(at), up=tuple(up))
+            return
+        n = lambda x: x / (np.linalg.norm(x) or 1.0)  # noqa: E731
+        fwd = n(-v)
+        right = n(np.cross(fwd, up))
+
+        def rot(x, k, a):   # Rodrigues: x about the unit axis k by a radians
+            return x * np.cos(a) + np.cross(k, x) * np.sin(a) + k * np.dot(k, x) * (1 - np.cos(a))
+
+        a = np.radians(deg)
+        if op == "roll":
+            self.ui.set_camera(tuple(pos), tuple(at), up=tuple(rot(up, fwd, a)))
+            return
+        if way in ("left", "right"):
+            k = n(up)
+            v2 = rot(v, k, a if way == "left" else -a)
+            up2 = up
+        else:
+            k = right
+            s = 1 if way == "up" else -1
+            v2, up2 = rot(v, k, s * a), rot(up, k, s * a)
+        self.ui.set_camera(tuple(at + v2), tuple(at), up=tuple(n(up2)))
 
     # ---------------------------------------------------------------- the API
     def _need(self):
@@ -361,21 +632,31 @@ class Crafter:
                 v.select(ids, b.get("mode") or "set")
             elif op == "clear":
                 v.select([], "set")
-            elif op == "show":   # exactly these shown
+            elif op == "show":   # exactly these shown (Show All: the isolation ends)
+                self.pre_iso = None
                 v.show([i for i in ids if i in meshed], isolate=False, frame=bool(b.get("frame")))
             elif op == "isolate":
-                v.show([i for i in ids if i in meshed], isolate=False, frame=True)
+                if self.pre_iso is None:
+                    self.pre_iso = list(v.shown)
+                v.show([i for i in ids if i in meshed], isolate=False, frame=False)
+                self.aim(ids, "keep")
+            elif op == "exit_isolate":
+                if self.pre_iso is not None:
+                    back, self.pre_iso = self.pre_iso, None
+                    v.show(sorted(set(back) | {i for i in v.shown}), isolate=False, frame=False)
+                    self.aim(list(v.shown), "keep")
             elif op == "hide":
                 v.show([i for i in v.shown if i not in ids], isolate=False, frame=False)
             elif op == "add":
                 v.show(sorted(set(v.shown) | {i for i in ids if i in meshed}), isolate=False, frame=False)
             elif op == "zoom":
                 if ids or v.shown:
-                    v.frame(ids or list(v.shown))
+                    self.aim(ids or list(v.shown), "keep")
             elif op == "see":
                 v.set_see_through(bool(b.get("on")))
             elif op == "tint":
-                self.tint_on = bool(b.get("on"))
+                mode = b.get("mode")
+                self.tint_on = mode if mode in ("links", "colors") else ("links" if b.get("on") is True else False)
                 self.draw_tint()
             elif op == "arrows":
                 self.arrows = b.get("mode") if b.get("mode") in ("off", "open", "all") else "open"
@@ -389,7 +670,15 @@ class Crafter:
         @ui.post("/api/axes")
         def axes(b):
             self._need()
-            return {"axes": self.model.axes(float(b.get("min_d_mm", 4)), bool(b.get("small")))}
+            self.last_axes = self.model.axes(float(b.get("min_d_mm", 4)), bool(b.get("small")))
+            return {"axes": self.last_axes}
+
+        @ui.post("/api/axis_pick")
+        def axis_pick(b):
+            """{on, shared}: while on, a click on a part picks its axis nearest the click (event axis_picked), not the part."""
+            self._need()
+            self.axis_pick, self.axis_shared = bool(b.get("on")), bool(b.get("shared", True))
+            return {"on": self.axis_pick}
 
         @ui.post("/api/axes_show")
         def axes_show(b):
@@ -397,18 +686,84 @@ class Crafter:
             self.view.show_candidates([x for x in b.get("lines") or [] if isinstance(x, dict)][:200])
             return {}
 
+        @ui.post("/api/camera")
+        def camera(b):
+            """{op: orient (name: front back left right top bottom iso; on: sel | shown) | turn (dir: left right up down; deg)
+            | roll (deg) | zoom (factor) | fit}"""
+            self._need()
+            op = b.get("op")
+            ids = list(self.view.selected) if b.get("on") == "sel" and self.view.selected else list(self.view.shown)
+            if op == "orient":
+                name = str(b.get("name"))
+                if name not in VIEWS:
+                    raise E("orient: " + ", ".join(VIEWS))
+                self.aim(ids, name)
+            elif op == "fit":
+                self.aim(ids, "keep")
+            elif op in ("turn", "roll", "zoom"):
+                self.nudge(op, str(b.get("dir", "left")), float(b.get("deg", 90)), float(b.get("factor", 0.8)))
+            else:
+                raise E(f"camera: unknown op {op}")
+            return {}
+
+        @ui.post("/api/colors")
+        def colors(b):
+            """The STEP's colours (read after the file: ready false until then) and every part's colour as the URDF will have it."""
+            self._need()
+            st = self.colors_state()
+            if st["ready"]:
+                st["effective"] = {str(k): v for k, v in self.part_hex().items()}
+            return st
+
+        @ui.post("/api/studio_check")
+        def studio_check(b):
+            """{folder}: where Export to Studio would write, and whether it may."""
+            st = ex.studio_folder_state(str(b.get("folder") or ""))
+            ws = ex.studio_examples()
+            st["workspace"] = str(ws) if ws else None
+            return st
+
+        @ui.post("/api/sim")
+        def sim(b):
+            """The joint simulator: {op: on | off (as built) | target {targets: {joint: deg or mm}} | home | halt | random | sweep
+            | speed {speed} | state}."""
+            self._need()
+            op = b.get("op", "state")
+            if op == "off":
+                self.sim_off()
+                return self.sim.state() if self.sim else {"running": False, "joints": []}
+            if op != "state" or self.sim is None:
+                if self.sim is None or not self.sim.running:
+                    self.sim_on()
+            S = self.sim
+            if op == "target":
+                S.command({str(k): v for k, v in (b.get("targets") or {}).items()})
+            elif op == "home":
+                S.home()
+            elif op == "halt":
+                S.halt()
+            elif op == "random":
+                S.randomise()
+            elif op == "sweep":
+                S.sweep()
+            elif op == "speed":
+                S.speed = float(min(4.0, max(0.05, float(b.get("speed", 1.0)))))
+            elif op not in ("on", "state"):
+                raise E(f"sim: unknown op {op}")
+            return S.state()
+
         @ui.post("/api/explode")
         def explode(b):
             self._need()
+            if float(b.get("amount", 0) or 0) > 0 or float(b.get("parts", 0) or 0) > 0:
+                self.sim_off()   # (one or the other: the joints moved, or the parts pulled apart)
             by = "links" if b.get("by") == "links" else "subs"
             from model_crafter.model import shared_depth, sub_of
 
             parents = axes = None
             if by == "links":
                 links = self.model.spec["links"]
-                groups = {pid: L["name"] for L in links for pid in L["parts"]}
-                for p in self.model.parts:
-                    groups.setdefault(p["id"], "(none)")
+                groups = self.part_links()
                 parents = {L["name"]: L.get("parent") for L in links}
                 axes = {L["name"]: (np.asarray(L["joint"]["origin_mm"], float) * 1e-3, np.asarray(L["joint"]["axis"], float))
                         for L in links if L.get("parent") and L.get("joint")}
@@ -416,7 +771,9 @@ class Crafter:
                 depth = shared_depth(self.model.parts)
                 groups = {p["id"]: sub_of(p.get("group", ""), depth) for p in self.model.parts}
             self.view.explode(groups, min(3.0, max(0.0, float(b.get("amount", 0)))), min(3.0, max(0.0, float(b.get("parts", 0)))), parents, axes, {}, by)
-            return {}
+            if b.get("fit"):
+                self.aim(list(self.view.shown), "keep")
+            return self.view_state()
 
         @ui.post("/api/spec")
         def spec(b):
@@ -436,14 +793,18 @@ class Crafter:
                     J = new_joint(k)
                 links.append({"name": n, "parts": sorted({int(i) for i in L.get("parts") or [] if int(i) in valid}), "material": L.get("material") or "aluminium 6061-T6",
                               "mass_kg": float(L["mass_kg"]) if L.get("mass_kg") else None, "parent": L.get("parent") or None,
-                              "joint": ({**new_joint(k), **J, "name": clean_name(J.get("name"), f"j{k}")} if J else None)})
+                              "joint": ({**new_joint(k), **J, "name": clean_name(J.get("name"), f"j{k}")} if J else None),
+                              "color": L.get("color") if HEX.fullmatch(str(L.get("color") or "")) else None, "frame": clean_frame(L.get("frame"))})
+            colors = {str(int(k)): v.lower() for k, v in (s.get("colors") or {}).items() if int(k) in valid and HEX.fullmatch(str(v))}
             with self.lock:
-                self.model.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links}
+                self.model.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
+                                   "tip": clean_tip(s.get("tip"), names)}
                 self.model.save_spec()
             if "open_link" in b:
                 self.open_link = int(b["open_link"])
             self.draw_tint()
             self.draw_arrows()
+            self._sim_sync()
             return {"spec": self.model.spec}
 
         @ui.post("/api/links_from_subs")
@@ -454,6 +815,7 @@ class Crafter:
                 self.model.save_spec()
             self.draw_tint()
             self.draw_arrows()
+            self._sim_sync()
             return {"spec": self.model.spec}
 
         @ui.post("/api/auto_joints")
@@ -463,12 +825,15 @@ class Crafter:
                 said = auto_joints(self.model, self.model.axes(float(b.get("min_d_mm", 4)), False))
                 self.model.save_spec()
             self.draw_arrows()
+            self._sim_sync()
             return {"spec": self.model.spec, "said": said}
 
         @ui.post("/api/pick")
         def pick(b):
             self._need()
             k = b.get("link")
+            if k is not None:
+                self.sim_off()   # (faces are picked on the parts as built)
             self.view.set_pick(None if k is None else f"jax{int(k)}")
             return self.view_state()
 
@@ -567,11 +932,22 @@ class Crafter:
             if self.job.get("state") == "running":
                 raise E("an export is running")
             ex.check_spec(self.model.spec)
+            try:
+                ex.check_drive(b.get("runner") or "none", b.get("actuator") or "position", b.get("control") or "position")
+            except ValueError as e:
+                raise E(str(e)) from None
+            if b.get("studio"):
+                stt = ex.studio_folder_state(str(b["studio"]))
+                if not stt["ok"]:
+                    raise E(stt["why"])
             self.job = {"state": "running", "t0": time.time(), "log": []}
 
             def run():
                 try:
                     r = ex.export(self.model, b.get("engine") or "auto", b.get("runner") or "none", float(b.get("chord") or 0.1), b.get("collision") or "parts",
+                                  colors=b.get("colors", True) is not False, studio=(b.get("studio") or None),
+                                  actuator=b.get("actuator") or "position", control=b.get("control") or "position",
+                                  detail=b.get("detail") or "normal",
                                   log=lambda s: (self.job["log"].append(s), self.ui.publish("job", {"state": "running", "log": s, "elapsed": time.time() - self.job["t0"]})))
                     self.job = {"state": "done", "result": r}
                 except Exception as e:  # noqa: BLE001

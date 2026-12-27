@@ -61,6 +61,34 @@ def shared_depth(parts: list[dict]) -> int:
     return max(1, n)
 
 
+def clean_frame(f):
+    """A link's frame as the spec keeps it: {z, x} (each +x… -z, joint, -joint or three numbers), or None (the CAD's axes)."""
+    if not isinstance(f, dict):
+        return None
+    out = {}
+    for k in ("z", "x"):
+        v = f.get(k)
+        if isinstance(v, str) and v in ("+x", "-x", "+y", "-y", "+z", "-z", "joint", "-joint"):
+            out[k] = v
+        elif isinstance(v, (list, tuple)) and len(v) == 3 and any(abs(float(x)) > 1e-9 for x in v):
+            out[k] = [float(x) for x in v]
+    if not out:
+        return None
+    from model_crafter.frames import frame_matrix
+
+    frame_matrix(out, {"axis": [0, 0, 1]})   # (raises when x and z are along each other)
+    return out
+
+
+def clean_tip(t, names) -> dict:
+    """The end effector: {link (None: the end of the longest chain), point_mm (None: the link's origin), frame (None: the link's)}."""
+    t = t if isinstance(t, dict) else {}
+    pt = t.get("point_mm")
+    return {"link": t.get("link") if t.get("link") in names else None,
+            "point_mm": [float(x) for x in pt] if isinstance(pt, (list, tuple)) and len(pt) == 3 else None,
+            "frame": clean_frame(t.get("frame"))}
+
+
 def clean_name(s, default="link") -> str:
     return re.sub(r"[^\w-]", "_", str(s or default)).strip("_")[:40] or default
 
@@ -92,6 +120,21 @@ class Model:
             log(line)
         if p.wait() != 0:
             raise RuntimeError("reading the STEP failed: " + " | ".join(tail[-5:]))
+
+    def step_colors(self, log=print) -> dict:
+        """{part id: {"hex": "#rrggbb" | None, "faces": {face index: "#rrggbb"}}}: the STEP's colours (step_colors.py, in a process of
+        its own, about 10 s; kept in the cache)."""
+        cf = self.cache / "colors.json"
+        if not cf.is_file():
+            env = dict(os.environ)
+            env["PYTHONPATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH", "")])
+            r = subprocess.run([sys.executable, "-m", "model_crafter.step_colors", str(self.step), str(self.cache / "parts.json"), str(cf)],
+                               capture_output=True, text=True, env=env)
+            if r.returncode != 0 or not cf.is_file():
+                log(f"the STEP's colours not read: {(r.stdout + r.stderr).strip()[-300:]}")
+                return {}
+        return {int(k): {"hex": v.get("hex"), "faces": {int(f): h for f, h in (v.get("faces") or {}).items()}}
+                for k, v in json.loads(cf.read_text())["parts"].items()}
 
     def load(self, log=print) -> None:
         self.cache.mkdir(parents=True, exist_ok=True)
@@ -168,16 +211,23 @@ class Model:
             ids = [j for i in L.get("parts") or [] if int(i) in moved for j in moved[int(i)]] if moved is not None else [int(i) for i in L.get("parts") or []]
             links.append({"name": clean_name(L.get("name")), "parts": [i for i in ids if i in valid],
                           "material": L.get("material") or "aluminium 6061-T6", "mass_kg": L.get("mass_kg") or None,
-                          "parent": L.get("parent") or None, "joint": ({**new_joint(k), **J} if L.get("parent") else None)})
+                          "parent": L.get("parent") or None, "joint": ({**new_joint(k), **J} if L.get("parent") else None), "color": L.get("color") or None,
+                          "frame": clean_frame(L.get("frame"))})
+        colors = {}   # the colours bound to parts (by the person), carried over as the links' parts are
+        for k, v in (s.get("colors") or {}).items():
+            for j in (moved.get(int(k), []) if moved is not None else [int(k)]):
+                if j in valid:
+                    colors[str(j)] = v
         if links:
-            self.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links}
+            self.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
+                         "tip": clean_tip(s.get("tip"), {L["name"] for L in links})}
             if moved is not None:
                 self.save_spec()
 
     def save_spec(self) -> None:
         self.out.mkdir(parents=True, exist_ok=True)
         tmp = self.spec_file.with_suffix(".tmp")
-        used = {i for L in self.spec["links"] for i in L["parts"]}
+        used = {i for L in self.spec["links"] for i in L["parts"]} | {int(k) for k in (self.spec.get("colors") or {})}
         out = {**self.spec, "source": {"file": str(self.step), "stamp": self.cache.name},   # the parts' identity: an edited file's are found again
                "refs": {str(p["id"]): {"name": p["name"], "vol_cm3": p["vol_cm3"], "bbox_mm": p["bbox_mm"]} for p in self.parts if p["id"] in used}}
         tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
@@ -215,6 +265,26 @@ class Model:
         if L.get("mass_kg"):
             return float(L["mass_kg"])
         return self.link_volume_cm3(L) * 1e-6 * materials().get(L.get("material") or "", 2700.0)
+
+
+DEFAULT_COLOR = "#b4b9c3"
+
+
+def part_colors(model: Model, spec: dict, step: dict | None = None) -> dict:
+    """Each linked part's colours for the URDF: {part id: {"hex": its colour, "faces": {face index: colour}}}. A part's colour: the one
+    bound to it (spec colors), else the STEP's, else its link's (a link's color), else DEFAULT_COLOR; its faces keep the STEP's own
+    colours unless a colour is bound to the part (a bound colour covers the whole part)."""
+    step = model.step_colors() if step is None else step
+    bound = {int(k): v for k, v in (spec.get("colors") or {}).items()}
+    out = {}
+    for L in spec["links"]:
+        for pid in L["parts"]:
+            sc = step.get(pid) or {}
+            if pid in bound:
+                out[pid] = {"hex": bound[pid], "faces": {}}
+            else:
+                out[pid] = {"hex": sc.get("hex") or L.get("color") or DEFAULT_COLOR, "faces": dict(sc.get("faces") or {})}
+    return out
 
 
 def links_from_subs(model: Model, skip_small: bool = True) -> list[dict]:

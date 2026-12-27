@@ -31,6 +31,9 @@ if [ -x "$REPO/vendor/solidcraft-cli/solidcraft-cli" ]; then
   export SOLIDCRAFT_CLI="$REPO/vendor/solidcraft-cli/solidcraft-cli"
 fi
 
+# robot-studio's examples workspace: Export → Export to Studio writes a project there (a folder model-crafter wrote, or a new one)
+export STUDIO_EXAMPLES=${STUDIO_EXAMPLES:-/mnt/disk-1/dev/robot_studio-commands/examples}
+
 [ -f "$STEP" ] || { echo "no such STEP file: $STEP" >&2; exit 1; }
 mkdir -p "$OUT"
 echo "model-crafter: $STEP -> $OUT  (http://$HOST:$PORT)"

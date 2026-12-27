@@ -12,7 +12,9 @@ runner.kind), <out>/project.yaml. robot-studio opens it (python -m worldstudio <
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
 import shutil
 import time
@@ -53,17 +55,19 @@ def engine_for(choice: str) -> str:
     return choice
 
 
-def own_build(model, spec: dict, work: Path, collision: str = "parts") -> dict:
+def own_build(model, spec: dict, work: Path, collision: str = "parts", colors: bool = True) -> dict:
     from model_crafter import urdf_builder as ub
-    from model_crafter.model import materials
+    from model_crafter.model import materials, part_colors
 
+    pc = part_colors(model, spec) if colors else None   # (before the names are cleaned: the parts' ids are what count)
     spec = {**spec, "name": _name(spec.get("name")),
             "links": [{**L, "name": ub._name(L["name"]), "parent": ub._name(L["parent"]) if L.get("parent") else None} for L in spec["links"]]}
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
-    res = ub.build(spec, model.meshes(), model.parts, work, {k: {"rho": v} for k, v in materials().items()}, collision=collision)
-    return {"urdf": res["urdf"], "warnings": res.get("warnings", []), "links": res.get("links")}
+    res = ub.build(spec, model.meshes(), model.parts, work, {k: {"rho": v} for k, v in materials().items()}, collision=collision, colors=pc)
+    used = sorted({h for r in res.get("links") or [] for h in r.get("visual_colors") or []})
+    return {"urdf": res["urdf"], "warnings": res.get("warnings", []), "links": res.get("links"), "colors": used}
 
 
 # ---------------------------------------------------------------- the checks
@@ -171,26 +175,141 @@ def validate(urdf: Path) -> dict:
 
 
 # ---------------------------------------------------------------- the robot folder
-def config_text(name: str, urdf: str, joints: list, tip: str, runner: str = "none") -> str:
-    """A robotnode config (robot-studio's): the joints, the tip, implicit drives (the full effort at about 6° or 2 mm off)."""
+# ---------------------------------------------------------------- the robotnode config: simulator, actuator, controller
+SIMULATORS = ("none", "mujoco", "steel", "isaac")
+ACTUATORS = {   # the page's choice -> robotnode.actuator kind, and which simulators take it
+    "position": ("implicit", SIMULATORS),                     # the simulator's own joint drive (PD inside the solver): stiff, stable
+    "pd_dc_motor": ("pd_dc_motor", SIMULATORS),               # explicit PD on a DC motor's torque-speed line (Isaac Lab's DCMotor)
+    "mit": ("mit", ("none", "mujoco", "steel")),              # an MIT-mode drive: q*, dq*, kp, kd, tau_ff each cycle, quantised, delayed
+}
+CONTROLS = ("position", "mit")   # position: the drive's own gains, a position setpoint; mit: gains and feed-forward torque each cycle
+MIT_RANGES = {"p": 12.5, "kp": 500.0, "kd": 5.0}   # the common MIT frame's ranges (Damiao, CubeMars...): p rad, kp, kd
+EXPLICIT_DT = 0.001   # s: an explicit drive's step (its PD is computed once a step)
+
+
+def joint_inertia(urdf: Path) -> dict:
+    """{joint: the inertia (kg m2, or kg) it moves at the as-built pose}: the joint-space mass matrix's diagonal (Pinocchio, CRBA)."""
+    try:
+        import pinocchio as pin
+
+        m = pin.buildModelFromUrdf(str(urdf))
+        d = m.createData()
+        M = pin.crba(m, d, pin.neutral(m))
+        out = {}
+        for jid in range(1, m.njoints):
+            j = m.joints[jid]
+            if j.nv == 1:
+                out[m.names[jid]] = float(M[j.idx_v, j.idx_v])
+        return out
+    except Exception:  # noqa: BLE001  (no Pinocchio: the gains are not capped)
+        return {}
+
+
+STABLE_RATIO = (0.5, 0.2)   # robotnode.actuator's STABLE_RATIO: kd dt / J at most, without and with a torque delay (an explicit drive)
+
+
+def drive_gains(joints: list, inertia: dict, actuator: str, dt: float) -> tuple[list, list, list[str]]:
+    """kp, kd for each joint: the full effort at about 6 degrees (2 mm) off, damped (kd = 0.06 kp). For an explicit drive (its PD
+    computed once a step) robotnode's own rule (actuator.suggest_gains): kd <= ratio x J / dt (0.2 with a delay: the MIT drive's
+    bus delay; 0.5 without) and inside an MIT frame's range, then kp <= kd^2 / (4 J) (critically damped with that kd), J the inertia
+    the joint moves as built. -> (kp, kd, notes on what was lowered)."""
+    kp, kd, notes = [], [], []
+    ratio = STABLE_RATIO[1 if actuator == "mit" else 0]
+    for name, kind, effort in joints:
+        p0 = effort / FULL_EFFORT_AT.get(kind, FULL_EFFORT_AT["revolute"])
+        p, d = p0, p0 * DAMPING_RATIO
+        J = inertia.get(name)
+        if actuator == "mit":
+            p = min(p, MIT_RANGES["kp"])
+        why = ""
+        if actuator != "position" and J:
+            want = max(d, 2.0 * math.sqrt(p * J))   # (critical damping when the step allows it)
+            d = min(want, ratio * J / dt)
+            why = f"the {dt * 1e3:g} ms step" if d < want else ""
+            if actuator == "mit" and d > MIT_RANGES["kd"]:
+                d, why = MIT_RANGES["kd"], f"the MIT frame's kd range ({MIT_RANGES['kd']:g})"
+            p = min(p, d * d / (4.0 * J))
+        elif actuator == "mit":
+            d = min(d, MIT_RANGES["kd"])
+        if p < p0 * 0.999:
+            notes.append(f"{name}: kp {p0:.4g} -> {p:.4g} with kd {d:.4g}, held by {why or 'the step'} (J {J:.3g} kg m2: critically damped)")
+        kp.append(round(p, 4))
+        kd.append(round(d, 5))
+    return kp, kd, notes
+
+
+def actuator_text(name: str, joints: list, velocity: dict, kp: list, kd: list, actuator: str, control: str, notes: list) -> str:
+    """robotnode's actuator file (runner.actuator) for the chosen drive."""
+    import yaml
+
+    kind = ACTUATORS[actuator][0]
+    effort = [float(e) for _, _, e in joints]
+    a = {"name": f"{name} ({kind}, made by model-crafter)", "kind": kind, "command": "mit" if control == "mit" else "pd",
+         "kp": kp, "kd": kd, "effort_limit": effort}
+    if kind == "pd_dc_motor":
+        a.update(saturation=effort, velocity_limit=[round(1.5 * velocity.get(n, 3.0), 4) for n, _, _ in joints], delay_steps=0)
+    if kind == "mit":
+        a.update(mit_ranges={"p": MIT_RANGES["p"], "v": [round(max(1.5 * velocity.get(n, 3.0), 1.0), 3) for n, _, _ in joints],
+                             "kp": MIT_RANGES["kp"], "kd": MIT_RANGES["kd"], "t": [round(1.2 * e, 3) for e in effort]},
+                 mit_bits={"p": 16, "v": 12, "kp": 12, "kd": 12, "t": 12}, cmd_delay_steps=2, loop_steps=1, current_tau=0.002)
+    a.update(armature=0.0, damping=0.0, friction=0.0)
+    head = {"implicit": "the simulator's own joint drive (PD inside the solver)",
+            "pd_dc_motor": "an explicit PD on a DC motor's torque-speed line (stall = the effort limit, no-load speed 1.5 x the URDF's velocity)",
+            "mit": "an MIT-mode drive: q*, dq*, kp, kd and a feed-forward torque each cycle, on the common frame's ranges and bit widths, "
+                   "2 steps of bus delay, a 2 ms current loop (typical values, not a datasheet's)"}[kind]
+    txt = (f"# {name}'s drives, made by model-crafter: {head}.\n"
+           "# effort_limit: the URDF's <limit effort>; kp gives the full effort at about 6 degrees off, kd = 0.06 kp"
+           + (", both capped for the explicit drive's step by the inertia each joint moves (Pinocchio, as built)" if kind != "implicit" else "") + ".\n"
+           "# armature, damping, friction: 0 (not known). Replace them, and the gains, with the motors' own when you have them.\n")
+    txt += "".join(f"#   {n}\n" for n in notes)
+    return txt + yaml.safe_dump(a, sort_keys=False, default_flow_style=None, width=140)
+
+
+def config_text(name: str, urdf: str, joints: list, tip: str, runner: str = "none", actuator_file: str | None = None,
+                kp: list | None = None, kd: list | None = None, actuator: str = "position", control: str = "position") -> str:
+    """A robotnode config (robot-studio's): the joints, the tip, the simulator (runner.kind), the drives (an actuator file, or
+    implicit drives inline) and the task controller: position (its gains sent) or MIT (the drive's gains and the feed-forward torque)."""
     import yaml
 
     kinds = [k for _, k, _ in joints]
     effort = [e for _, _, e in joints]
-    kp = [round(e / FULL_EFFORT_AT.get(k, FULL_EFFORT_AT["revolute"]), 4) for e, k in zip(effort, kinds)]
-    kd = [round(x * DAMPING_RATIO, 5) for x in kp]
+    if kp is None:
+        kp = [round(e / FULL_EFFORT_AT.get(k, FULL_EFFORT_AT["revolute"]), 4) for e, k in zip(effort, kinds)]
+        kd = [round(x * DAMPING_RATIO, 5) for x in kp]
+    explicit = actuator != "position"
+    act = actuator_file or {"kind": "implicit", "kp": kp, "kd": kd, "effort_limit": [float(e) for e in effort]}
+    ctrl = {"kind": "task", "path": "joint", "rate": 250}
+    if control == "position":
+        ctrl.update(kp=list(kp), kd=list(kd))
+    ctrl.update(feedforward=True, max_speed=1.0, max_acc=3.0, max_jerk=30.0, max_lin_speed=0.15, max_lin_acc=0.6, max_lin_jerk=3.0,
+                max_ang_speed=1.0, max_ang_acc=3.0, max_ang_jerk=15.0)
     cfg = {"robot": {"name": name, "urdf": urdf, "joints": [n for n, _, _ in joints], "tip": tip, "initial": [0.0] * len(joints)},
            "link": {k: f"{name}_{k}" for k in ("state", "command", "status", "target", "joint_target")},
-           "runner": {"kind": runner, "dt": 0.002, "speed": 1.0, "publish_every": 2,
-                      "actuator": {"kind": "implicit", "kp": kp, "kd": kd, "effort_limit": [float(e) for e in effort]},
-                      "command_timeout": 0.2, "collision": {"simulator": False, "check": "none", "margin": 0.001, "on_hit": "hold"}},
-           "controller": {"kind": "task", "path": "joint", "rate": 250, "kp": list(kp), "kd": list(kd)}}
+           "runner": {"kind": runner, "dt": EXPLICIT_DT if explicit else 0.002, "speed": 1.0, "publish_every": 4 if explicit else 2,
+                      "actuator": act, "command_timeout": 0.2, "collision": {"simulator": False, "check": "none", "margin": 0.001, "on_hit": "hold"}},
+           "controller": ctrl}
+    ctl_note = ("the task controller sends a position setpoint and its gains (the drive's PD)" if control == "position" else
+                "the task controller sends q*, dq* and the feed-forward torque (gravity, inertia) each cycle; the gains are the drive's (actuator file)")
     return (f"# {name}: made from a STEP by model-crafter\n"
-            "# runner.kind: none (no simulator) | mujoco | steel | isaac. Collisions between links are off (the parts touch as built at the joints).\n"
+            f"# simulator (runner.kind): {runner} (none | mujoco | steel | isaac); drives: {ACTUATORS[actuator][0]}; control: {control}: {ctl_note}.\n"
+            "# Collisions between links are off (the parts touch as built at the joints).\n"
             + yaml.safe_dump(cfg, sort_keys=False, default_flow_style=None, width=120))
 
 
-def install(out: Path, urdf: Path, name: str, runner: str = "none") -> dict:
+def check_drive(runner: str, actuator: str, control: str) -> None:
+    if runner not in SIMULATORS:
+        raise ValueError(f"simulator: {', '.join(SIMULATORS)}")
+    if actuator not in ACTUATORS:
+        raise ValueError(f"actuator: {', '.join(ACTUATORS)}")
+    if control not in CONTROLS:
+        raise ValueError(f"control: {', '.join(CONTROLS)}")
+    if runner not in ACTUATORS[actuator][1]:
+        raise ValueError(f"{runner} does not take {ACTUATORS[actuator][0]} drives (it takes: "
+                         f"{', '.join(k for k, (_, sims) in ACTUATORS.items() if runner in sims)})")
+
+
+def install(out: Path, urdf: Path, name: str, runner: str = "none", actuator: str = "position", control: str = "position",
+            tip: str | None = None) -> dict:
     """The URDF and the files beside it into <out>/robot/ (replacing an earlier export's), its config and <out>/project.yaml."""
     robot = out / "robot"
     if robot.exists():
@@ -199,9 +318,16 @@ def install(out: Path, urdf: Path, name: str, runner: str = "none") -> dict:
     target = robot / f"{name}.urdf"
     if (robot / urdf.name) != target:
         (robot / urdf.name).replace(target)
+    check_drive(runner, actuator, control)
     r = urdf_robot(target)
+    if tip:
+        r["tip"] = tip
+    vel = {j.get("name"): float(j.find("limit").get("velocity", 3.0)) for j in ET.parse(target).getroot().findall("joint") if j.find("limit") is not None}
+    kp, kd, notes = drive_gains(r["joints"], joint_inertia(target) if actuator != "position" else {}, actuator, EXPLICIT_DT)
+    act = robot / f"{name}_actuator.yaml"
+    act.write_text(actuator_text(name, r["joints"], vel, kp, kd, actuator, control, notes))
     cfg = robot / f"{name}.yaml"
-    cfg.write_text(config_text(name, target.name, r["joints"], r["tip"], runner))
+    cfg.write_text(config_text(name, target.name, r["joints"], r["tip"], runner, act.name, kp, kd, actuator, control))
     (out / "project.yaml").write_text(f"""# {name}: made from a STEP by model-crafter (its links, joints and masses: robot.json). Open it in robot-studio:
 #   python -m worldstudio {out}
 # runner.kind in robot/{name}.yaml: none (no simulator) | mujoco | steel | isaac.
@@ -212,24 +338,109 @@ project:
 robots:
   - robot/{name}.yaml
 """)
-    return {"config": str(cfg), "project": str(out / "project.yaml"), "urdf": str(target), "joints": [n for n, _, _ in r["joints"]], "tip": r["tip"]}
+    return {"config": str(cfg), "project": str(out / "project.yaml"), "urdf": str(target), "joints": [n for n, _, _ in r["joints"]], "tip": r["tip"],
+            "drive": {"simulator": runner, "actuator": ACTUATORS[actuator][0], "control": control, "kp": kp, "kd": kd, "notes": notes}}
 
 
-def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1, collision: str = "parts", log=print) -> dict:
+STUDIO_MARK = ".model-crafter"   # a studio project folder model-crafter wrote (and may write again)
+
+
+def studio_examples() -> Path | None:
+    """robot-studio's examples workspace: $STUDIO_EXAMPLES, else ~/dev/robot_world/robot_studio-commands/examples."""
+    for d in (os.environ.get("STUDIO_EXAMPLES"), Path.home() / "dev/robot_world/robot_studio-commands/examples"):
+        if d and Path(d).expanduser().is_dir():
+            return Path(d).expanduser().resolve()
+    return None
+
+
+def studio_folder_state(folder: str) -> dict:
+    """Where a studio export would go and whether it may: {path, exists, ours, ok, why}."""
+    ws = studio_examples()
+    name = re.sub(r"[^\w.-]", "_", (folder or "").strip()).strip("._")
+    if ws is None:
+        return {"ok": False, "why": "robot-studio's examples folder not found (set STUDIO_EXAMPLES)"}
+    if not name:
+        return {"ok": False, "why": "a folder name"}
+    d = ws / name
+    ours = (d / STUDIO_MARK).is_file()
+    if d.exists() and not ours:
+        return {"ok": False, "path": str(d), "exists": True, "ours": False,
+                "why": f"{d.name} is in the examples already and was not written by model-crafter: choose another name"}
+    return {"ok": True, "path": str(d), "exists": d.exists(), "ours": ours, "workspace": str(ws)}
+
+
+def studio_export(model, robot_dir: Path, name: str, folder: str, runner: str = "none") -> dict:
+    """The robot folder (URDF, meshes, robotnode config) and a project.yaml as a project of robot-studio's examples workspace:
+    <examples>/<folder>/{project.yaml, robot/, cad_robot.json, .model-crafter}. A folder model-crafter did not write is never touched."""
+    st = studio_folder_state(folder)
+    if not st["ok"]:
+        raise ValueError(st["why"])
+    d = Path(st["path"])
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True)
+    shutil.copytree(robot_dir, d / "robot")
+    if model.spec_file.is_file():
+        shutil.copy2(model.spec_file, d / "cad_robot.json")
+    step = str(model.step).replace(str(Path.home()), "~", 1)
+    (d / "project.yaml").write_text(f"""# {name}: made from its STEP by model-crafter (the links, joints and masses: cad_robot.json; the URDF and its
+# robotnode config: robot/). Written again by model-crafter's Export to Studio: edit the robot there, not here.
+# runner.kind in robot/{name}.yaml: none (no simulator) | mujoco | steel | isaac.
+project:
+  name: {name} (model-crafter)
+  description: the robot made from its STEP by model-crafter
+
+cad:                        # its CAD model
+  file: {step}
+  robot: robot/{name}.yaml
+
+robots:                     # robotnode configs, relative to this file
+  - robot/{name}.yaml
+""")
+    (d / STUDIO_MARK).write_text(json.dumps({"step": str(model.step), "written": time.strftime("%Y-%m-%d %H:%M:%S"), "robot": name}))
+    rel = os.path.relpath(d, Path(st["workspace"]).parent)
+    return {"path": str(d), "project": str(d / "project.yaml"), "open": f"worldstudio/run.sh studio {rel}", "replaced": st["exists"]}
+
+
+def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1, collision: str = "parts", log=print, colors: bool = True,
+           studio: str | None = None, actuator: str = "position", control: str = "position", detail: str = "normal") -> dict:
     from model_crafter import solidcraft
 
     spec = model.spec
     check_spec(spec)
+    check_drive(runner, actuator, control)
+    from model_crafter.frames import DETAIL
+
+    if detail not in DETAIL:
+        raise ValueError(f"visual detail: {', '.join(DETAIL)}")
     eng = engine_for(engine)
     t0 = time.time()
     work = model.out / "build" / eng
     log(f"building with {'SolidCraft' if eng == 'solidcraft' else 'the own engine'}")
-    built = solidcraft.build(model, spec, work, chord, log) if eng == "solidcraft" else own_build(model, spec, work, collision)
+    built = solidcraft.build(model, spec, work, chord, log) if eng == "solidcraft" else own_build(model, spec, work, collision, colors)
+    from model_crafter import frames
+    from model_crafter import urdf_builder as ub
+    from model_crafter.solidcraft import PREFIX
+
+    names = {L["name"]: (PREFIX + L["name"] if eng == "solidcraft" else ub._name(L["name"])) for L in spec["links"]}
+    if eng == "solidcraft":   # (one URDF link a part placement: folded into one a robot link, the collisions their hulls)
+        log("one URDF link a robot link")
+        built["merged"] = frames.merge_fixed(Path(built["urdf"]), set(names.values()), names[spec["links"][0]["name"]],
+                                             "hull" if collision == "hull" else "parts")
+    if detail != "full":
+        log(f"lighter visuals ({detail})")
+        built["visuals"] = frames.simplify_visuals(Path(built["urdf"]), detail)
+    log("link frames and the end effector")
+    tip = frames.reframe(Path(built["urdf"]), spec, names)
     log("validating")
     val = validate(Path(built["urdf"]))
-    inst = install(model.out, Path(built["urdf"]), _name(spec["name"]), runner)
+    inst = install(model.out, Path(built["urdf"]), _name(spec["name"]), runner, actuator, control, tip=tip)
     root = ET.parse(inst["urdf"]).getroot()
+    if studio:
+        log("writing the studio project")
+        inst["studio"] = studio_export(model, Path(inst["urdf"]).parent, _name(spec["name"]), studio, runner)
+    inst["colors"] = built.get("colors")
     return {"engine": eng, "seconds": round(time.time() - t0, 1), "validation": val, "warnings": built.get("warnings", []),
             "urdf_links": len(root.findall("link")), "urdf_joints": len(root.findall("joint")),
             "mass_kg": round(sum(float(m.get("value")) for m in root.iter("mass")), 4),
-            "matched": built.get("matched"), "parts": built.get("parts"), **inst}
+            "matched": built.get("matched"), "parts": built.get("parts"), "merged": built.get("merged"), "visuals": built.get("visuals"), **inst}

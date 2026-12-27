@@ -24,11 +24,12 @@ is from its own feature list (`solidcraft-cli commands`, 1 247 commands) and wha
 |---|---|---|---|
 | One selection for tree and view; Ctrl, Shift, box | ✓ | ✓ (box: Shift + drag) | ✓ |
 | Hide / show (eye, Tab) | ✓ | ✓ eye; H, Shift + H | ✓ |
-| Isolate | ✓ | ✓ I | ✓ Ctrl + I, Exit Isolation |
+| Isolate | ✓ Isolate, Exit Isolate bar | ✓ I; Isolate becomes Exit Isolation, and a bar over the view says how many parts are shown, with Exit Isolation | ✓ Ctrl + I, Exit Isolation |
 | Transparency | ✓ per component | ◐ everything not selected | ✓ `browser.opacity` per body or placement |
-| Zoom to selection / fit | ✓ F | ✓ F, double click | ✓ |
-| Heads-up view toolbar | ✓ | ✓ over the 3D view: zoom to fit or selection, view orientation, hide, show, isolate, transparency | ✓ |
-| Ribbon (CommandManager), navigators on the left, a command's options in the left pane (PropertyManager; NX: docked dialog, OK/Apply/Cancel), cue line | ✓ | ✓ the same: ribbon (Assembly, Robot, Evaluate, Export), navigators (Assembly, Robot, Axes), dialogs with OK, Apply, Cancel, a cue line | ✓ its own ribbon |
+| Zoom to selection / fit | ✓ F | ✓ F, Z, double click, + and − | ✓ |
+| Standard views, view selector | ✓ view orientation (Space), view cube | ✓ a view menu laid out as an unfolded cube (Front, Back, Left, Right, Top, Bottom), two isometric views, aim at the selection; keys 1–7, Space; turns of 90° (arrow keys: 15°) and roll | ✓ |
+| Heads-up view toolbar | ✓ | ✓ over the 3D view: zoom to fit, selection, in, out; view orientation; hide, show, isolate / exit isolation, transparency, exploded view | ✓ |
+| Ribbon (CommandManager), navigators on the left, a command's options in the left pane (PropertyManager; NX: docked dialog, OK/Apply/Cancel), cue line | ✓ | ✓ the same: ribbon (Assembly, Robot, Evaluate, Export), navigators (Assembly with the axes under the parts, Robot), dialogs with OK, Apply, Cancel, a cue line | ✓ its own ribbon |
 | Selection bar with a type filter (NX) | ✓ | ✓ kind filter and search over the Assembly navigator | ◐ |
 | Colours, appearances | ✓ | ◐ by kind, by robot link | ✓ appearances, materials |
 | Display states, configurations | ✓ | ✗ | ◐ configurations (`config.*`), no display states |
@@ -39,7 +40,7 @@ is from its own feature list (`solidcraft-cli commands`, 1 247 commands) and wha
 | | SolidWorks | model-crafter | SolidCraft |
 |---|---|---|---|
 | Measure | ✓ | ◐ between two axes only | ✓ `inspect.measure` |
-| Temporary axes (every cylinder's axis) | ✓ | ✓ the axis viewer: coaxial faces of several parts as one line, filtered, shown, measured | ◐ hole and round-face origins when picking |
+| Temporary axes (every cylinder's axis) | ✓ | ✓ coaxial faces of several parts as one axis, listed under each part it goes through (in the Assembly navigator), filtered, drawn, measured | ◐ hole and round-face origins when picking |
 | Section view | ✓ | ✗ | ✓ `inspect.section` (saved sections, measured) |
 | Mass properties | ✓ | ◐ per robot link, from the meshes | ✓ exact, per body and assembly (`assembly.mass_properties`) |
 | Interference, clearance | ✓ | ✗ | ✓ `inspect.interference`, `inspect.clearance` |
@@ -49,8 +50,8 @@ is from its own feature list (`solidcraft-cli commands`, 1 247 commands) and wha
 
 | | SolidWorks | model-crafter | SolidCraft |
 |---|---|---|---|
-| Exploded view | ✓ steps, directions | ◐ one explosion: sub-assemblies or robot links along their joints, then parts | ✓ `explode.create`, saved |
-| Animate the explosion | ✓ | ✗ (robot-studio: GIF) | ✗ (no command for it in its list) |
+| Exploded view | ✓ steps, directions | ◐ one explosion: sub-assemblies, or robot links along their joints, then parts; a distance slider with steps, animate, collapse; axes and joint arrows move with their parts; not saved | ✓ `explode.create`, saved |
+| Animate the explosion | ✓ | ◐ in the view (▶ Animate, Collapse), not recorded | ✗ (no command for it in its list) |
 | Mates (concentric, coincident, distance…) | ✓ | — joints only | ✓ `assembly.constraint.create` (mate, flush, distance, concentric, insert, parallel, angle, tangent…) |
 | Joints, driven motion | ✓ Motion Study | ✓ robot joints (axis from a detected axis, picked faces, ±x/y/z, typed; limits, effort) | ✓ `joint.create`, `joint.as_built`, `joint.drive`, limits, dynamics |
 | Simulate the motion | ✓ Motion (physics add-in) | ✓ through robot-studio: MuJoCo, Steel, Isaac Sim | ✗ |
@@ -71,9 +72,11 @@ is from its own feature list (`solidcraft-cli commands`, 1 247 commands) and wha
 | | SolidWorks | model-crafter | SolidCraft |
 |---|---|---|---|
 | Links from the assembly's parts | ◐ the URDF exporter add-in (sw_urdf_exporter) | ✓ from sub-assemblies, by hand, by right click; a link's parts list | ✓ one link a component |
-| Joint axes found from the geometry | ◐ the add-in's reference axes | ✓ detected axes, "joints from axes" | ◐ faces and holes picked |
+| Joint axes found from the geometry | ◐ the add-in's reference axes | ✓ detected axes, "joints from axes"; an axis picked in the 3D view (its line, or a part near its bore) set as a joint's axis | ◐ faces and holes picked |
 | Masses and inertia | ✓ exact | ◐ meshes (own engine) · ✓ exact (SolidCraft engine) | ✓ exact |
-| URDF export | ◐ the add-in (ROS 1 layout) | ✓ two engines; robot folder with a robotnode config | ✓ `file.export_urdf` (also MJCF, SDF) |
+| Link frames (x, y, z of each link) | ◐ the add-in's coordinate systems, made by hand | ✓ the robot's frame, z along the joint, or chosen axes; the base's frame turns the robot; drawn in the view | ◐ z along the joint (its export) |
+| Tool frame (TCP) | ◐ a coordinate system | ✓ a point and a frame on the end-effector link: a `tcp` link, robotnode's tip | ✗ |
+| URDF export | ◐ the add-in (ROS 1 layout) | ✓ two engines, one URDF link a robot link, light visuals, convex collisions; robot folder with a robotnode config | ✓ `file.export_urdf` (also MJCF, SDF; a link a part) |
 | The URDF validated (Pinocchio, MuJoCo, gravity hold) | ✗ | ✓ | ✗ |
 | Opened in a simulator | ✗ | ✓ robot-studio | ✗ |
 

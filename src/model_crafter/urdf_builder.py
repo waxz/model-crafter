@@ -296,11 +296,45 @@ def covered_volume(hulls: list, samples: int = 40_000, seed: int = 0) -> float:
     return box * float(inside.mean())
 
 
+def colour_meshes(ids: list[int], meshes, colors: dict) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """A link's triangles grouped by colour: [(#rrggbb, vertices, faces)], the largest group first. colors {part id: {hex, faces:
+    {face index: hex}}}; a part's triangles carry their face index in the meshes' s{id} (the scan's)."""
+    groups: dict = {}
+    for i in ids:
+        v, f = meshes[f"v{i}"].astype(float), meshes[f"f{i}"]
+        c = colors.get(i) or {}
+        base = c.get("hex") or "#b4b9c3"
+        tri_hex = np.full(len(f), base, dtype=object)
+        if c.get("faces") and f"s{i}" in meshes.files:
+            sid = meshes[f"s{i}"]
+            for fid, hx in c["faces"].items():
+                tri_hex[sid == int(fid)] = hx
+        for hx in set(tri_hex.tolist()):
+            sel = f[tri_hex == hx]
+            groups.setdefault(hx, []).append((v, sel))
+    out = []
+    for hx, items in groups.items():
+        V, F, base = [], [], 0
+        for v, f in items:
+            u, inv = np.unique(f, return_inverse=True)
+            V.append(v[u])
+            F.append(inv.reshape(-1, 3) + base)
+            base += len(u)
+        out.append((hx, np.vstack(V), np.vstack(F)))
+    return sorted(out, key=lambda g: -len(g[2]))
+
+
+def _rgba(hx: str) -> str:
+    return " ".join(f"{int(hx[k:k + 2], 16) / 255:.4g}" for k in (1, 3, 5)) + " 1"
+
+
 def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict, *, collision: str | None = None,
-          visual_max_tris: int | None = None) -> dict:
+          visual_max_tris: int | None = None, colors: dict | None = None) -> dict:
     """Write `out`/<name>.urdf and the meshes; -> {urdf, links: [...], warnings}. `meshes` gives v{id} (metres) and f{id} (triangles)
     per part (an npz); `parts_info` the scan's part records (for the names); `materials` {name: {rho}}. `collision` and
-    `visual_max_tris` (the module's docstring): the arguments, else the spec's keys of those names, else "parts" and VISUAL_MAX_TRIS."""
+    `visual_max_tris` (the module's docstring): the arguments, else the spec's keys of those names, else "parts" and VISUAL_MAX_TRIS.
+    `colors` ({part id: {hex, faces}}, model.part_colors): each link's visual split by colour, a mesh and a <material> a colour
+    (the parts' and their faces' colours); None: one uncoloured visual a link, as before."""
     import trimesh
 
     order = check(spec)
@@ -334,9 +368,21 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
                                                            L.get("mass_kg") or None)
         to_link = lambda m: trimesh.Trimesh(np.asarray(m.vertices) - o, m.faces, process=False)  # noqa: E731  (the link's frame)
         shift = to_link(merged)
-        vis = out / "meshes" / "visual" / f"{ln}.stl"
-        vmesh = visual_mesh(shift, budget)
-        vmesh.export(vis)
+        visuals = []   # [(path, #rrggbb or None, mesh)]
+        if colors:
+            groups = colour_meshes(ids, meshes, colors)
+            total = sum(len(g[2]) for g in groups) or 1
+            for k, (hx, gv, gf) in enumerate(groups):
+                part_budget = max(100, int(budget * len(gf) / total)) if budget else 0
+                gm = visual_mesh(to_link(trimesh.Trimesh(gv, gf, process=False)), part_budget)
+                vp = out / "meshes" / "visual" / (f"{ln}.stl" if len(groups) == 1 else f"{ln}_{k}.stl")
+                gm.export(vp)
+                visuals.append((vp, hx, gm))
+        else:
+            vp = out / "meshes" / "visual" / f"{ln}.stl"
+            gm = visual_mesh(shift, budget)
+            gm.export(vp)
+            visuals.append((vp, None, gm))
         pieces, notes = collision_pieces(shift, [to_link(p) for p in part_meshes], mode)
         warn = list(warn) + notes
         warnings += [f"{ln}: {w}" for w in warn]
@@ -351,14 +397,20 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
         ET.SubElement(inr, "origin", xyz=" ".join(f"{x:.6g}" for x in c), rpy="0 0 0")
         ET.SubElement(inr, "mass", value=f"{mass:.6g}")
         ET.SubElement(inr, "inertia", ixx=f"{I[0, 0]:.6g}", ixy=f"{I[0, 1]:.6g}", ixz=f"{I[0, 2]:.6g}", iyy=f"{I[1, 1]:.6g}", iyz=f"{I[1, 2]:.6g}", izz=f"{I[2, 2]:.6g}")
-        for tag, p in [("visual", vis)] + [("collision", cp) for cp in cols]:
-            e = ET.SubElement(link, tag)
+        for vp, hx, _ in visuals:
+            e = ET.SubElement(link, "visual")
             ET.SubElement(e, "origin", xyz="0 0 0", rpy="0 0 0")
-            ET.SubElement(ET.SubElement(e, "geometry"), "mesh", filename=f"meshes/{tag}/{p.name}")
+            ET.SubElement(ET.SubElement(e, "geometry"), "mesh", filename=f"meshes/visual/{vp.name}")
+            if hx:
+                ET.SubElement(ET.SubElement(e, "material", name=f"c_{hx[1:]}"), "color", rgba=_rgba(hx))
+        for cp in cols:
+            e = ET.SubElement(link, "collision")
+            ET.SubElement(e, "origin", xyz="0 0 0", rpy="0 0 0")
+            ET.SubElement(ET.SubElement(e, "geometry"), "mesh", filename=f"meshes/collision/{cp.name}")
         rows.append(dict(link=ln, parts=len(ids), mass_kg=round(mass, 4), com_mm=[round(float(x) * 1e3, 2) for x in c],
                          inertia_diag=[float(f"{I[k, k]:.4g}") for k in range(3)], cad_tris=int(len(shift.faces)),
-                         visual_tris=int(len(vmesh.faces)), visual_watertight=bool(vmesh.is_watertight),
-                         visual_kb=round(vis.stat().st_size / 1024, 1), collision=mode, collision_pieces=len(cols),
+                         visual_tris=int(sum(len(m.faces) for _, _, m in visuals)), visual_watertight=all(bool(m.is_watertight) for _, _, m in visuals),
+                         visual_kb=round(sum(p.stat().st_size for p, _, _ in visuals) / 1024, 1), visual_colors=[h for _, h, _ in visuals if h], collision=mode, collision_pieces=len(cols),
                          collision_tris=int(sum(len(pc.faces) for pc in pieces)),
                          collision_volume_ratio=round(covered_volume(pieces) / abs(float(shift.volume)), 2)
                          if abs(float(shift.volume)) > 1e-12 else None,   # what the pieces cover, over the link's own volume (1: tight)

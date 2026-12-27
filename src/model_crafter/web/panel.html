@@ -3,7 +3,7 @@
      with its heads-up toolbar, a cue line and a status bar at the bottom. -->
 <div id="ribbon" class="rb">
   <div class="rb-title"><span class="rb-logo">◆</span><b>model-crafter</b><span id="file" class="rb-file" title="the STEP file">–</span><span id="status" class="vw-pill">reading…</span></div>
-  <div class="rb-tabs" id="rbtabs"><button data-rb="assembly" class="on">Assembly</button><button data-rb="robot">Robot</button><button data-rb="evaluate">Evaluate</button><button data-rb="export">Export</button></div>
+  <div class="rb-tabs" id="rbtabs"><button data-rb="assembly" class="on">Assembly</button><button data-rb="robot">Robot</button><button data-rb="evaluate">Evaluate</button><button data-rb="motion">Motion</button><button data-rb="export">Export</button></div>
   <div class="rb-row" data-row="assembly">
     <div class="rb-grp"><div class="rb-cmds">
       <button class="rb-big" data-cmd="open" data-icon="open" title="open another STEP assembly">Open STEP</button>
@@ -29,9 +29,11 @@
       <button class="rb-big" data-cmd="newlink" data-icon="add" title="a new link: its parts, its parent, its joint">New Link</button>
       <button class="rb-big" data-cmd="editlink" data-icon="links" title="the link chosen in the Robot navigator">Edit Link</button>
       <button class="rb-big" data-cmd="editjoint" data-icon="joint" title="the joint of the link chosen in the Robot navigator: axis, point, limits">Edit Joint</button>
+      <button class="rb-big" data-cmd="axpick" data-icon="axis" title="pick an axis in the 3D view (its line, or a part near its bore), then the joint it is for">Joint Axis from 3D</button>
     </div><div class="rb-gl">Links and joints</div></div>
     <div class="rb-grp"><div class="rb-cmds">
       <button class="rb-big" data-cmd="colourlinks" data-icon="colour" title="each link's parts in its colour">Colour by Link</button>
+      <button class="rb-big" data-cmd="colourparts" data-icon="colour" title="the parts' own colours, as the URDF will have them: bound to the part, else the STEP's, else the link's">Part Colours</button>
       <button class="rb-big" data-cmd="arrows" data-icon="arrow" title="the joints' axes as arrows: the open one, all, none">Joint Arrows</button>
     </div><div class="rb-gl">Show</div></div>
   </div>
@@ -42,9 +44,21 @@
       <button class="rb-big" data-cmd="tempaxes" data-icon="axis" title="every detected bore and shaft as a line (Temporary Axes)">Temporary Axes</button>
     </div><div class="rb-gl">Evaluate</div></div>
   </div>
+  <div class="rb-row" data-row="motion" hidden>
+    <div class="rb-grp"><div class="rb-cmds">
+      <button class="rb-big" data-cmd="joints" data-icon="joint" title="move the joints: a slider each, their load against their effort">Joint Panel</button>
+    </div><div class="rb-gl">Command</div></div>
+    <div class="rb-grp"><div class="rb-cmds">
+      <button class="rb-big" data-cmd="simhome" data-icon="undo" title="every joint to 0 (as built)">Home</button>
+      <button class="rb-big" data-cmd="simsweep" data-icon="move" title="each joint in turn to its lower and upper limit, and back">Sweep Joints</button>
+      <button class="rb-big" data-cmd="simrandom" data-icon="explode" title="a random pose inside the limits">Random Pose</button>
+      <button class="rb-big" data-cmd="simoff" data-icon="trash" title="stop, and the parts back as built">As Built</button>
+    </div><div class="rb-gl">Motion (a light simulator: kinematics and gravity loads)</div></div>
+  </div>
   <div class="rb-row" data-row="export" hidden>
     <div class="rb-grp"><div class="rb-cmds">
       <button class="rb-big" data-cmd="urdf" data-icon="urdf" title="create and validate the URDF; write the robot folder">Create URDF</button>
+      <button class="rb-big" data-cmd="studio" data-icon="open" title="create the URDF and write it, its config and a project into robot-studio's examples">Export to Studio</button>
     </div><div class="rb-gl">Robot</div></div>
   </div>
 </div>
@@ -54,46 +68,62 @@
 
 <!-- the resource bar: navigators -->
 <div class="nv-bar" id="navbar">
-  <button data-nav="assembly" class="on" title="Assembly navigator: the parts">▤ Assembly</button>
+  <button data-nav="assembly" class="on" title="Assembly navigator: the parts, each with its bores and shafts (the axes found in it)">▤ Assembly <span class="vw-count" id="naxes" title="axes found">0 ⌀</span></button>
   <button data-nav="robot" title="Robot navigator: links and joints, in their chain">⚙ Robot</button>
-  <button data-nav="axes" title="Reference geometry: the detected axes">⌀ Axes <span class="vw-count" id="naxes">0</span></button>
 </div>
 
 <!-- the active command's dialog (PropertyManager): shown above the navigator -->
 <div id="dialog" class="dl" hidden></div>
 
-<!-- the selection bar: what the navigator lists and Show All shows -->
+<!-- the selection bar: what the navigator lists and Show All shows; the axes listed under their parts -->
 <div class="sb" id="selbar">
-  <select id="kindfilter" title="type filter"><option value="all">All parts</option><option value="part">Structural</option><option value="motor">Motors</option><option value="small">Screws, nuts</option><option value="nosmall">All but screws</option></select>
+  <select id="kindfilter" title="type filter"><option value="all">All parts</option><option value="part">Structural</option><option value="motor">Motors</option><option value="small">Screws, nuts</option><option value="nosmall">All but screws</option><option value="unbound">Not in a link</option></select>
   <input type="search" id="search" placeholder="Filter by name or assembly">
   <button class="sb-mini" id="expand" title="expand all">⊞</button><button class="sb-mini" id="collapse" title="collapse all">⊟</button>
 </div>
+<div class="sb sb-ax" id="axbar">
+  <label class="vw-switch" title="each part's bores and shafts listed under it (a selected part opens to them)"><input type="checkbox" id="axtree" checked> ⌀ axes under parts</label>
+  <label title="the smallest bore or shaft listed">Ø ≥ <input type="number" id="mind" value="4" min="0" step="1" style="width: 3.6em"> mm</label>
+  <label class="vw-switch" title="only the axes through two parts or more: a motor, its bearing and the next link's bore share one (the joint candidates)"><input type="checkbox" id="axshared" checked> shared</label>
+  <label class="vw-switch" title="the axes of screws, nuts and pins too"><input type="checkbox" id="axsmall"> screws</label>
+  <span class="vw-hint" id="axcount"></span>
+</div>
 
+<div id="asmcard" class="mc-card"></div>
+<div id="linkcard" class="mc-card" hidden></div>
 <div class="nv" data-pane="assembly"><div id="tree" class="mc-tree" tabindex="0"></div></div>
 <div class="nv" data-pane="robot" hidden><div id="robotnav" class="mc-tree"></div></div>
-<div class="nv" data-pane="axes" hidden>
-  <div class="sb">
-    <span class="vw-seg" id="axmode" title="which axes are listed">
-      <button data-v="sel" class="on" title="the axes of the selected parts: select a part, see its bores and shafts">Selected parts</button>
-      <button data-v="joint" title="the axes through the open joint's link and its parent">Joint's links</button>
-      <button data-v="all" title="every axis found">All</button></span>
-    <button class="sb-mini" id="axiso" title="only the selected parts in the 3D view, with their axes">Isolate</button>
-  </div>
-  <div class="sb"><label>Ø ≥ <input type="number" id="mind" value="4" min="0" step="1" style="width: 4em"> mm</label>
-    <label class="vw-switch" title="only the axes through two parts or more: a motor, its bearing and the next link's bore share one (the joint candidates)"><input type="checkbox" id="axshared" checked> shared by 2+ parts</label>
-    <label class="vw-switch"><input type="checkbox" id="axsmall"> screws' axes</label>
-    <span class="vw-hint" id="axcount"></span></div>
-  <div id="axlist" class="mc-tree"></div>
-</div>
 <div class="nv-props" id="props"></div>
 
 <!-- the heads-up view toolbar: moved over the 3D view by panel.js -->
 <div id="hud" class="hud" hidden>
-  <button data-hud="fit" title="zoom to fit (F)">⤢</button><button data-hud="sel" title="zoom to the selection">⌖</button>
-  <span class="hud-sep"></span><span id="views" title="view orientation"></span><span class="hud-sep"></span>
-  <button data-hud="hide" title="hide the selection (H)">◌</button><button data-hud="showall" title="show all (Shift + H)">●</button><button data-hud="isolate" title="isolate the selection (I)">◉</button>
+  <button data-cam="fit" title="zoom to fit (F)">⤢</button><button data-cam="sel" title="zoom to the selection (Z)">⌖</button>
+  <button data-cam="zin" title="zoom in (+)">＋</button><button data-cam="zout" title="zoom out (−)">－</button>
+  <span class="hud-sep"></span>
+  <span class="hud-dd"><button id="viewbtn" title="view orientation (Space): the standard views">⬚ <span id="viewname">Iso</span> ▾</button>
+    <div class="hud-menu" id="viewmenu" hidden>
+      <div class="hud-cube">
+        <button data-view="top" title="Top (Ctrl 5)">Top</button>
+        <button data-view="left" title="Left (Ctrl 3)">Left</button><button data-view="front" title="Front (Ctrl 1)">Front</button><button data-view="right" title="Right (Ctrl 4)">Right</button><button data-view="back" title="Back (Ctrl 2)">Back</button>
+        <button data-view="bottom" title="Bottom (Ctrl 6)">Bottom</button>
+      </div>
+      <div class="hud-mrow"><button data-view="iso" title="Isometric (Ctrl 7)">Iso ↘</button><button data-view="iso2" title="Isometric from the left">Iso ↙</button></div>
+      <div class="hud-mrow"><label class="hud-chk"><input type="checkbox" id="viewsel"> aim at the selection</label></div>
+      <div class="hud-mrow hud-turn" title="turn the view about what it looks at (arrow keys: 15°, with Shift: 90°)">
+        <button data-turn="left">↶ 90°</button><button data-turn="up">⤒ 90°</button><button data-turn="down">⤓ 90°</button><button data-turn="right">↷ 90°</button><button data-turn="roll">⟳ roll</button></div>
+    </div></span>
+  <span class="hud-sep"></span>
+  <button data-hud="hide" title="hide the selection (H)">◌</button><button data-hud="showall" title="show all (Shift + H)">●</button>
+  <button data-hud="isolate" id="isobtn" title="isolate the selection: only it shown (I); again: exit isolation">◉ Isolate</button>
   <label class="hud-chk" title="transparency of the parts not selected"><input type="checkbox" id="see"> ◫</label>
+  <span class="hud-sep"></span>
+  <button data-hud="explode" id="exbtn" title="the exploded view (E)">✣</button>
 </div>
+<!-- shown while parts are isolated or the view is exploded (as SolidWorks' Exit Isolate bar): moved over the 3D view -->
+<div id="isobar" class="isobar" hidden><span id="isosay">Isolated</span><button id="isoexit" class="vw-btn small primary" title="every part shown again (Esc)">Exit Isolation</button></div>
+<div id="pickbar" class="isobar pickbar" hidden><span id="picksay">Picking an axis</span><button id="pickdone" class="vw-btn small" title="stop picking (Esc)">Done</button></div>
+<div id="simbar" class="isobar simbar" hidden><span id="simsay">Joints moved</span><button id="simpanel" class="vw-btn small">Joint Panel</button><button id="simhome" class="vw-btn small">Home</button><button id="simoff" class="vw-btn small" title="stop, and the parts back as built">As Built</button></div>
+<div id="exbar" class="isobar exbar" hidden><span>Exploded</span><input type="range" id="exquick" min="0" max="2" step="0.05" title="how far apart"><button id="excollapse" class="vw-btn small" title="the parts as built">Collapse</button></div>
 
 <!-- the cue line and the status bar: moved under everything by panel.js -->
 <div id="cue" class="cue"><span id="cueline">Select parts in the navigator or the 3D view.</span><span class="cue-grow"></span>
