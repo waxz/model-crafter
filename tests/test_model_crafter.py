@@ -337,3 +337,167 @@ def test_frames_merge_and_tip_keep_the_dynamics(tmp_path):
     assert frames.frame_matrix({"z": "joint", "x": "+x"}, {"axis": [0, 1, 0]})[:, 2].tolist() == [0, 1, 0]
     with pytest.raises(ValueError):
         frames.frame_matrix({"z": "+x", "x": "-x"})
+
+
+def test_exact_mass_from_the_solid():
+    """A 20 x 30 x 50 mm box moved to (100, 0, 0): volume, centre and inertia as the formulas give; the engine takes them over the mesh's."""
+    pytest.importorskip("OCP")
+    import numpy as np
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.gp import gp_Pnt
+
+    from model_crafter import urdf_builder as ub
+    from model_crafter.step_mass import props
+
+    a, b, c = 20.0, 30.0, 50.0
+    p = props(BRepPrimAPI_MakeBox(gp_Pnt(100, 0, 0), a, b, c).Shape())
+    V = a * b * c
+    assert abs(p["vol_mm3"] - V) < 1e-6 * V
+    assert np.allclose(p["com_mm"], [110, 15, 25])
+    assert np.allclose(np.diag(p["I_mm5"]), [V * (b * b + c * c) / 12, V * (a * a + c * c) / 12, V * (a * a + b * b) / 12], rtol=1e-9)
+    # the engine: the exact numbers win over a mesh that is wrong on purpose (a box twice as big)
+    import trimesh
+
+    big = trimesh.creation.box((0.04, 0.06, 0.1))
+    ex = (p["vol_mm3"] * 1e-9, np.asarray(p["com_mm"]) * 1e-3, np.asarray(p["I_mm5"]) * 1e-15)
+    m, com, I, warn, _, _ = ub.inertial([(big.vertices, big.faces)], 2700.0, None, [ex])
+    assert abs(m - V * 1e-9 * 2700) < 1e-9 and np.allclose(com, [0.11, 0.015, 0.025])
+    m2, *_ = ub.inertial([(big.vertices, big.faces)], 2700.0, None, None)
+    assert abs(m2 - 8 * m) < 1e-6
+
+
+def test_part_masses_printed_fill_and_datasheet():
+    """Printed parts at a fill, a bought part at its datasheet mass (spread over its shape), the rest at the link's material."""
+    import numpy as np
+    import trimesh
+
+    from model_crafter import urdf_builder as ub
+    from model_crafter.model import clean_part_mass, part_category, part_mass_model
+
+    assert part_category({"group": "arm / Link1 / Link1_3D_Printed_Parts"}) == "printed"
+    assert part_category({"group": "arm / Link1 / Link1_Purchase_Parts"}) == "bought"
+    assert part_category({"group": "arm / Link1 / Link1_Metal_Parts"}) == "machined"
+    assert part_category({"group": "arm"}) is None
+    pm = clean_part_mass({"1": {"material": "PLA (printed, along layers)", "fill": 0.5}, "2": {"kg": 0.3, "material": "x"},
+                          "3": {"material": "no such"}, "9": {"kg": 1}}, {1, 2, 3})
+    assert pm == {"1": {"material": "PLA (printed, along layers)", "fill": 0.5}, "2": {"kg": 0.3}}
+    spec = {"part_mass": pm}
+    dens, kgs = part_mass_model(spec)({"material": "aluminium 6061-T6"}, [1, 2, 3])
+    assert dens == [1240.0 * 0.5, 2700.0, 2700.0] and kgs == [None, 0.3, None]
+    box = trimesh.creation.box((0.01, 0.01, 0.01))   # 1 cm³ each
+    parts = [(box.vertices + [k * 0.1, 0, 0], box.faces) for k in range(3)]
+    m, com, I, *_ = ub.inertial(parts, dens, None, None, kgs)
+    assert abs(m - (0.62e-3 + 0.3 + 2.7e-3)) < 1e-9
+    m1, _, I1, *_ = ub.inertial(parts[1:2], 2700.0, None, None, [0.3])   # the bought part alone: its inertia scaled to its mass
+    assert abs(m1 - 0.3) < 1e-12 and np.allclose(I1, 0.3 * (0.01 ** 2 + 0.01 ** 2) / 12 * np.eye(3))
+
+
+def test_review_finds_facing_masses_and_reference_senses(tmp_path):
+    """The reBot's mistakes made small: a robot reaching along CAD -x, printed and bought parts weighed as solid aluminium, a joint
+    turning the other way from a reference URDF (and the reference itself turned 180°)."""
+    from model_crafter import review
+
+    class M:
+        parts = [{"id": 1, "name": "plate", "group": "arm / Link1_3D_Printed_Parts", "kind": "structural", "vol_cm3": 10.0},
+                 {"id": 2, "name": "DM-J4310", "group": "arm / Link1_Purchase_Parts", "kind": "motors", "vol_cm3": 99.0},
+                 {"id": 3, "name": "screw", "group": "arm", "kind": "small", "vol_cm3": 0.1}]
+
+        def part(self, i):
+            return next((p for p in self.parts if p["id"] == i), None)
+
+    spec = {"name": "r", "origin_mm": [0, 0, 0], "links": [
+        {"name": "base", "parts": [1], "material": "aluminium 6061-T6", "parent": None, "joint": None},
+        {"name": "arm", "parts": [2], "material": "aluminium 6061-T6", "parent": "base",
+         "joint": {"name": "j1", "type": "revolute", "axis": [0, 1, 0], "origin_mm": [-200, 0, 100], "lower": -180, "upper": 180, "effort": 10, "velocity": 3}}],
+        "tip": {"link": None, "point_mm": None, "frame": None}}
+    fs = review.review_spec(M(), spec, None, [])
+    titles = " | ".join(f["title"] for f in fs)
+    assert "faces CAD -x" in titles and "printed parts weighed as solid" in titles and "bought parts weighed from their solid" in titles
+    assert "on no bore" in titles and "screws and nuts left out" in titles and "default limits" in titles
+    fr = next(f for f in fs if "faces CAD" in f["title"])
+    assert fr["fix"]["frame"] == {"z": "+z", "x": "-x"}
+    spec["links"][0]["frame"] = fr["fix"]["frame"]   # turned: no longer reported
+    assert not any("faces CAD" in f["title"] for f in review.review_spec(M(), spec, None, []))
+
+    def urdf(path, axis2, flip_base):
+        rpy = "0 0 3.14159265" if flip_base else "0 0 0"
+        path.write_text(f"""<robot name="t"><link name="b"/>
+<link name="a"><inertial><mass value="1"/><inertia ixx="1e-3" iyy="1e-3" izz="1e-3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+<link name="c"><inertial><origin xyz="0.1 0 0"/><mass value="0.5"/><inertia ixx="1e-3" iyy="1e-3" izz="1e-3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+<joint name="j1" type="revolute"><parent link="b"/><child link="a"/><origin xyz="0 0 0.1" rpy="{rpy}"/><axis xyz="0 0 1"/><limit lower="-3" upper="3" effort="5" velocity="2"/></joint>
+<joint name="j2" type="revolute"><parent link="a"/><child link="c"/><origin xyz="0.2 0 0"/><axis xyz="{axis2}"/><limit lower="-3" upper="3" effort="5" velocity="2"/></joint></robot>""")
+        return path
+
+    ours = urdf(tmp_path / "ours.urdf", "0 1 0", False)
+    ref = urdf(tmp_path / "ref.urdf", "0 1 0", True)   # the same robot, built facing the other way: j2's axis turned with it
+    c = review.compare(ours, ref)
+    assert abs(abs(c["yaw_deg"]) - 180) < 1e-6 and [r["sense"] for r in c["rows"]] == ["same", "same"]
+    ref2 = urdf(tmp_path / "ref2.urdf", "0 -1 0", True)   # and with j2 turning the other way
+    c2 = review.compare(ours, ref2)
+    assert [r["sense"] for r in c2["rows"]] == ["same", "opposite"]
+    assert any("j2 turns the other way" in f["title"] for f in c2["findings"])
+
+
+def test_reference_agree_and_build_options(tmp_path):
+    """The definition against a reference URDF (no URDF built): a joint turning the other way and the robot facing the other way are
+    found and made to agree (limits and drives taken over); the builder's options are kept clean in the spec."""
+    from model_crafter.model import clean_build, clean_reference
+    from model_crafter.review import compare_spec, make_agree
+
+    ref = tmp_path / "ref.urdf"
+    ref.write_text("""<robot name="t"><link name="b"><inertial><mass value="2"/><inertia ixx="1e-3" iyy="1e-3" izz="1e-3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+<link name="a"><inertial><mass value="1"/><inertia ixx="1e-3" iyy="1e-3" izz="1e-3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+<link name="c"><inertial><origin xyz="-0.1 0 0"/><mass value="0.5"/><inertia ixx="1e-3" iyy="1e-3" izz="1e-3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+<joint name="r1" type="revolute"><parent link="b"/><child link="a"/><origin xyz="0 0 0.1"/><axis xyz="0 0 1"/><limit lower="-2" upper="2" effort="20" velocity="5"/></joint>
+<joint name="r2" type="revolute"><parent link="a"/><child link="c"/><origin xyz="0.2 0 0"/><axis xyz="0 1 0"/><limit lower="-1" upper="0.5" effort="7" velocity="9"/></joint></robot>""")
+    # ours: the same arm built along CAD -x, its second joint about -y (CAD), so in its own frame it turns the other way
+    spec = {"origin_mm": [0, 0, 0], "links": [
+        {"name": "base", "parts": [], "parent": None, "joint": None, "frame": None},
+        {"name": "l1", "parts": [], "parent": "base", "joint": {"name": "j1", "type": "revolute", "axis": [0, 0, 1], "origin_mm": [0, 0, 100], "lower": -180, "upper": 180, "effort": 10, "velocity": 3}},
+        {"name": "l2", "parts": [], "parent": "l1", "joint": {"name": "j2", "type": "revolute", "axis": [0, 1, 0], "origin_mm": [-200, 0, 100], "lower": -180, "upper": 180, "effort": 10, "velocity": 3}}],
+        "tip": {}}
+    lm = {"base": (2.0, 0), "l1": (1.0, 0), "l2": (0.5, 0)}
+    c = compare_spec(spec, lm, ref)
+    assert abs(abs(c["yaw_deg"]) - 180) < 1e-6 and [r["sense"] for r in c["rows"]] == ["same", "opposite"] and not c["agree"]
+    sp, done = make_agree(spec, lm, ref, ["senses", "facing", "limits"])
+    c2 = compare_spec(sp, lm, ref)
+    assert abs(c2["yaw_deg"]) < 1e-6 and [r["sense"] for r in c2["rows"]] == ["same", "same"] and c2["agree"], c2["findings"]
+    j2 = sp["links"][2]["joint"]
+    assert j2["axis"] == [-0.0, -1.0, -0.0] and j2["effort"] == 7 and abs(j2["lower"] + 57.2958) < 0.01 and abs(j2["upper"] - 28.6479) < 0.01
+    assert clean_build({"engine": "own", "detail": "coarse", "runner": "isaac", "colors": False, "chord": 0.2, "studio": " x ", "bogus": 1, "actuator": "nope"}) == \
+        {"engine": "own", "detail": "coarse", "runner": "isaac", "colors": False, "chord": 0.2, "studio": "x"}
+    assert clean_reference("  ~/a.urdf ") == "~/a.urdf" and clean_reference("") is None
+
+
+def test_motor_library_and_urdf_agreement(tmp_path, monkeypatch):
+    """A part's name finds its motor in robot-studio's actuator library (armature = rotor inertia x ratio²), and agreement() reads a URDF
+    against itself as agreeing, number by number, and against a changed one as not (an axis turned the other way, a mass)."""
+    from pathlib import Path
+
+    from model_crafter import motors
+    from model_crafter.review import agreement
+
+    lib = Path("/mnt/disk-1/dev/robot_studio-commands/robotnode/src/robotnode/actuator_library.py")
+    if lib.is_file():
+        monkeypatch.setenv("ROBOTNODE_LIBRARY", str(lib))
+        motors._LIB = None
+        assert motors.match("DM-J4340P") == "damiao_dm_j4340p_2ec_24v" and motors.match("DM-J4310") == "damiao_dm_j4310_2ec"
+        assert motors.match("6803ZZ") is None
+        p = motors.preset("damiao_dm_j4310_2ec")
+        assert abs(p["armature"] - 1.8e-5 * 10 ** 2) < 1e-9 and p["peak_torque"] == 7
+        dv = motors.drive_values({"links": [{"joint": {"name": "j1", "motor": "damiao_dm_j4310_2ec"}}, {"joint": {"name": "j2"}}]}, ["j1", "j2"])
+        assert dv["armature"] == [p["armature"], 0.0]
+
+    def urdf(path, axis2="0 1 0", m2=0.5):
+        path.write_text(f"""<robot name="t"><link name="b"><inertial><mass value="2"/><inertia ixx="1e-3" iyy="2e-3" izz="3e-3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+<link name="a"><inertial><origin xyz="0 0 0.05"/><mass value="1"/><inertia ixx="1e-3" iyy="1e-3" izz="1e-3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+<link name="c"><inertial><origin xyz="0.1 0 0"/><mass value="{m2}"/><inertia ixx="1e-3" iyy="2e-3" izz="1e-3" ixy="0" ixz="0" iyz="0"/></inertial></link>
+<joint name="j1" type="revolute"><parent link="b"/><child link="a"/><origin xyz="0 0 0.1"/><axis xyz="0 0 1"/><limit lower="-2" upper="2" effort="20" velocity="5"/></joint>
+<joint name="j2" type="revolute"><parent link="a"/><child link="c"/><origin xyz="0.2 0 0" rpy="0.3 0 0"/><axis xyz="{axis2}"/><limit lower="-1" upper="1" effort="7" velocity="9"/></joint></robot>""")
+        return path
+
+    a = urdf(tmp_path / "a.urdf")
+    r = agreement(a, a)
+    assert r["agree"] and all(x["origin_apart_mm"] == 0 and x["inertia_diff_pct"] == 0 for x in r["rows"]) and r["rows"][1]["length_mm"] == [200.0, 200.0]
+    r2 = agreement(urdf(tmp_path / "b.urdf", "0 -1 0", 0.8), a)
+    assert not r2["agree"] and r2["rows"][1]["sense"] == "opposite" and r2["rows"][1]["mass"] == [0.8, 0.5]

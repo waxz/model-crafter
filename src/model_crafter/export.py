@@ -1,9 +1,8 @@
 """Create and validate the URDF, then write a robot folder (a robot-studio project).
 
-    export(model, engine, runner, chord, collision, log)   engine: "auto" (SolidCraft when its command line is installed, else the
-                                                           own), "solidcraft" or "own" -> {engine, urdf, validation, ...}
-    own engine: urdf_builder: masses and inertias from the parts' meshes (a material's density, or a typed mass), one URDF link a
-                robot link (its parts' meshes merged), collision hulls
+    export(model, engine, runner, chord, collision, log)   engine: "auto" (the own), "solidcraft" or "own" -> {engine, urdf, validation, ...}
+    own engine: urdf_builder: exact masses and inertias from the STEP's solids (model.exact_mass, OpenCascade; the meshes' only for a
+                part with no solid found), a material's density or a typed mass, one URDF link a robot link, collision hulls
     SolidCraft: solidcraft.build: exact solids, one URDF link a part placement fixed to its robot link
     validate(urdf)                                         the checks below -> {checks: [{check, ok, detail}], ok, compiled_mass_kg}
 
@@ -46,8 +45,8 @@ def check_spec(spec: dict) -> None:
 def engine_for(choice: str) -> str:
     from model_crafter import solidcraft
 
-    if choice == "auto":
-        return "solidcraft" if solidcraft.cli() else "own"
+    if choice == "auto":   # (the own engine: exact masses from the STEP's solids too, a URDF link a robot link, seconds not a minute)
+        return "own"
     if choice == "solidcraft" and not solidcraft.cli():
         raise RuntimeError("SolidCraft's command line is not installed (python tools/get_solidcraft.py --cli): choose the own engine")
     if choice not in ("solidcraft", "own"):
@@ -65,9 +64,14 @@ def own_build(model, spec: dict, work: Path, collision: str = "parts", colors: b
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
-    res = ub.build(spec, model.meshes(), model.parts, work, {k: {"rho": v} for k, v in materials().items()}, collision=collision, colors=pc)
+    exact = model.exact_mass() if hasattr(model, "exact_mass") else {}   # (the STEP's solids: exact masses and inertias)
+    from model_crafter.model import part_mass_model
+
+    res = ub.build(spec, model.meshes(), model.parts, work, {k: {"rho": v} for k, v in materials().items()}, collision=collision, colors=pc,
+                   exact=exact or None, part_mass=part_mass_model(spec))
     used = sorted({h for r in res.get("links") or [] for h in r.get("visual_colors") or []})
-    return {"urdf": res["urdf"], "warnings": res.get("warnings", []), "links": res.get("links"), "colors": used}
+    return {"urdf": res["urdf"], "warnings": res.get("warnings", []), "links": res.get("links"), "colors": used,
+            "masses": "exact (the STEP's solids)" if exact else "from the meshes"}
 
 
 # ---------------------------------------------------------------- the checks
@@ -238,7 +242,7 @@ def drive_gains(joints: list, inertia: dict, actuator: str, dt: float) -> tuple[
     return kp, kd, notes
 
 
-def actuator_text(name: str, joints: list, velocity: dict, kp: list, kd: list, actuator: str, control: str, notes: list) -> str:
+def actuator_text(name: str, joints: list, velocity: dict, kp: list, kd: list, actuator: str, control: str, notes: list, motor: dict | None = None) -> str:
     """robotnode's actuator file (runner.actuator) for the chosen drive."""
     import yaml
 
@@ -252,7 +256,11 @@ def actuator_text(name: str, joints: list, velocity: dict, kp: list, kd: list, a
         a.update(mit_ranges={"p": MIT_RANGES["p"], "v": [round(max(1.5 * velocity.get(n, 3.0), 1.0), 3) for n, _, _ in joints],
                              "kp": MIT_RANGES["kp"], "kd": MIT_RANGES["kd"], "t": [round(1.2 * e, 3) for e in effort]},
                  mit_bits={"p": 16, "v": 12, "kp": 12, "kd": 12, "t": 12}, cmd_delay_steps=2, loop_steps=1, current_tau=0.002)
-    a.update(armature=0.0, damping=0.0, friction=0.0)
+    has = bool(motor and any(motor["armature"]))
+    if has:   # (the joints' motors, robotnode's actuator library: armature = rotor inertia x ratio², friction, damping)
+        a.update(armature=[round(x, 6) for x in motor["armature"]], damping=[round(x, 6) for x in motor["damping"]], friction=[round(x, 6) for x in motor["friction"]])
+    else:
+        a.update(armature=0.0, damping=0.0, friction=0.0)
     head = {"implicit": "the simulator's own joint drive (PD inside the solver)",
             "pd_dc_motor": "an explicit PD on a DC motor's torque-speed line (stall = the effort limit, no-load speed 1.5 x the URDF's velocity)",
             "mit": "an MIT-mode drive: q*, dq*, kp, kd and a feed-forward torque each cycle, on the common frame's ranges and bit widths, "
@@ -260,7 +268,8 @@ def actuator_text(name: str, joints: list, velocity: dict, kp: list, kd: list, a
     txt = (f"# {name}'s drives, made by model-crafter: {head}.\n"
            "# effort_limit: the URDF's <limit effort>; kp gives the full effort at about 6 degrees off, kd = 0.06 kp"
            + (", both capped for the explicit drive's step by the inertia each joint moves (Pinocchio, as built)" if kind != "implicit" else "") + ".\n"
-           "# armature, damping, friction: 0 (not known). Replace them, and the gains, with the motors' own when you have them.\n")
+           + ("# armature, damping, friction: from each joint's motor (robotnode's actuator library):\n" + "".join(f"#   {n}\n" for n in motor["notes"])
+              if has else "# armature, damping, friction: 0 (no motor set on the joints). Set the joints' motors (Joint → Motor) for their own.\n"))
     txt += "".join(f"#   {n}\n" for n in notes)
     return txt + yaml.safe_dump(a, sort_keys=False, default_flow_style=None, width=140)
 
@@ -309,7 +318,7 @@ def check_drive(runner: str, actuator: str, control: str) -> None:
 
 
 def install(out: Path, urdf: Path, name: str, runner: str = "none", actuator: str = "position", control: str = "position",
-            tip: str | None = None) -> dict:
+            tip: str | None = None, spec: dict | None = None) -> dict:
     """The URDF and the files beside it into <out>/robot/ (replacing an earlier export's), its config and <out>/project.yaml."""
     robot = out / "robot"
     if robot.exists():
@@ -323,12 +332,21 @@ def install(out: Path, urdf: Path, name: str, runner: str = "none", actuator: st
     if tip:
         r["tip"] = tip
     vel = {j.get("name"): float(j.find("limit").get("velocity", 3.0)) for j in ET.parse(target).getroot().findall("joint") if j.find("limit") is not None}
-    kp, kd, notes = drive_gains(r["joints"], joint_inertia(target) if actuator != "position" else {}, actuator, EXPLICIT_DT)
+    from model_crafter import motors
+
+    mv = motors.drive_values(spec, [n for n, _, _ in r["joints"]]) if spec else None
+    inertia = joint_inertia(target) if actuator != "position" else {}
+    if mv and inertia:   # (the motor's armature adds to what each joint moves: the gains' cap sees both)
+        inertia = {n: inertia.get(n, 0.0) + a for (n, _, _), a in zip(r["joints"], mv["armature"])}
+    kp, kd, notes = drive_gains(r["joints"], inertia, actuator, EXPLICIT_DT)
     act = robot / f"{name}_actuator.yaml"
-    act.write_text(actuator_text(name, r["joints"], vel, kp, kd, actuator, control, notes))
+    act.write_text(actuator_text(name, r["joints"], vel, kp, kd, actuator, control, notes, mv))
     cfg = robot / f"{name}.yaml"
     cfg.write_text(config_text(name, target.name, r["joints"], r["tip"], runner, act.name, kp, kd, actuator, control))
-    (out / "project.yaml").write_text(f"""# {name}: made from a STEP by model-crafter (its links, joints and masses: robot.json). Open it in robot-studio:
+    (out / "project.yaml").write_text(f"""# {name}: made from a STEP by model-crafter (its links, joints, masses, frames and the builder's options: robot.json, a copy in
+# robot/{name}.model-crafter.json). Made again, the same way, without the page:
+#   python -m model_crafter build STEP --spec robot/{name}.model-crafter.json --out {out}
+# Open it in robot-studio:
 #   python -m worldstudio {out}
 # runner.kind in robot/{name}.yaml: none (no simulator) | mujoco | steel | isaac.
 project:
@@ -383,16 +401,20 @@ def studio_export(model, robot_dir: Path, name: str, folder: str, runner: str = 
     if model.spec_file.is_file():
         shutil.copy2(model.spec_file, d / "cad_robot.json")
     step = str(model.step).replace(str(Path.home()), "~", 1)
-    (d / "project.yaml").write_text(f"""# {name}: made from its STEP by model-crafter (the links, joints and masses: cad_robot.json; the URDF and its
-# robotnode config: robot/). Written again by model-crafter's Export to Studio: edit the robot there, not here.
+    (d / "project.yaml").write_text(f"""# {name}: made from its STEP by model-crafter. cad_robot.json (cad.spec) is everything it was made from: the links, joints,
+# masses, frames, the reference URDF and the builder's options (engine, detail, collision, simulator, drives); robot/: the URDF and its
+# robotnode config. Made again, the same way, without the page:
+#   python -m model_crafter build {str(model.step).replace(str(Path.home()), "~", 1)} --spec cad_robot.json --out <a folder>
+# Written again by model-crafter's Export to Studio: edit the robot there, not here.
 # runner.kind in robot/{name}.yaml: none (no simulator) | mujoco | steel | isaac.
 project:
   name: {name} (model-crafter)
   description: the robot made from its STEP by model-crafter
 
-cad:                        # its CAD model
+cad:                        # its CAD model, and the robot made from it (spec: model-crafter's robot.json)
   file: {step}
   robot: robot/{name}.yaml
+  spec: cad_robot.json
 
 robots:                     # robotnode configs, relative to this file
   - robot/{name}.yaml
@@ -403,7 +425,8 @@ robots:                     # robotnode configs, relative to this file
 
 
 def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1, collision: str = "parts", log=print, colors: bool = True,
-           studio: str | None = None, actuator: str = "position", control: str = "position", detail: str = "normal") -> dict:
+           studio: str | None = None, actuator: str = "position", control: str = "position", detail: str = "normal",
+           reference: str | None = None) -> dict:
     from model_crafter import solidcraft
 
     spec = model.spec
@@ -418,6 +441,9 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
     work = model.out / "build" / eng
     log(f"building with {'SolidCraft' if eng == 'solidcraft' else 'the own engine'}")
     built = solidcraft.build(model, spec, work, chord, log) if eng == "solidcraft" else own_build(model, spec, work, collision, colors)
+    if eng == "solidcraft" and spec.get("part_mass"):
+        built.setdefault("warnings", []).insert(0, f"SolidCraft takes each link's material only: the {len(spec['part_mass'])} parts' own materials, "
+                                                   "fills and masses are not in this URDF (the own engine has them)")
     from model_crafter import frames
     from model_crafter import urdf_builder as ub
     from model_crafter.solidcraft import PREFIX
@@ -432,10 +458,25 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
         built["visuals"] = frames.simplify_visuals(Path(built["urdf"]), detail)
     log("link frames and the end effector")
     tip = frames.reframe(Path(built["urdf"]), spec, names)
+    if reference and not Path(reference).expanduser().is_file():
+        raise ValueError(f"no reference URDF at {reference}")
     log("validating")
     val = validate(Path(built["urdf"]))
-    inst = install(model.out, Path(built["urdf"]), _name(spec["name"]), runner, actuator, control, tip=tip)
+    from model_crafter import review
+
+    findings = review.review_urdf(Path(built["urdf"]), spec)
+    cmp = None
+    if reference:
+        log("comparing with the reference")
+        try:
+            cmp = review.agreement(Path(built["urdf"]), Path(reference).expanduser())
+            findings += cmp["findings"]
+        except Exception as e:  # noqa: BLE001
+            findings.append({"level": "warn", "step": "urdf", "title": "the reference could not be compared", "detail": f"{type(e).__name__}: {e}", "fix": None})
+    inst = install(model.out, Path(built["urdf"]), _name(spec["name"]), runner, actuator, control, tip=tip, spec=spec)
     root = ET.parse(inst["urdf"]).getroot()
+    if model.spec_file.is_file():   # (everything it was made from, with the robot: python -m model_crafter build ... --spec it)
+        shutil.copy2(model.spec_file, Path(inst["urdf"]).parent / f"{_name(spec['name'])}.model-crafter.json")
     if studio:
         log("writing the studio project")
         inst["studio"] = studio_export(model, Path(inst["urdf"]).parent, _name(spec["name"]), studio, runner)
@@ -443,4 +484,5 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
     return {"engine": eng, "seconds": round(time.time() - t0, 1), "validation": val, "warnings": built.get("warnings", []),
             "urdf_links": len(root.findall("link")), "urdf_joints": len(root.findall("joint")),
             "mass_kg": round(sum(float(m.get("value")) for m in root.iter("mass")), 4),
-            "matched": built.get("matched"), "parts": built.get("parts"), "merged": built.get("merged"), "visuals": built.get("visuals"), **inst}
+            "matched": built.get("matched"), "parts": built.get("parts"), "merged": built.get("merged"), "visuals": built.get("visuals"),
+            "review": findings, "compare": cmp, "reference": reference, **inst}

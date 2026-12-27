@@ -61,6 +61,111 @@ def shared_depth(parts: list[dict]) -> int:
     return max(1, n)
 
 
+# ---------------------------------------------------------------- the parts' own masses
+# A vendor's STEP is simplified: a bought part (a motor, a bearing) is a plain solid where the real one has a housing, windings, magnets
+# and air; a printed part is solid where the print is walls and infill. Its volume times a density is then not its mass: a printed
+# part takes a fill, a bought part its datasheet mass (spread over its shape: its inertia keeps its form).
+CATEGORIES = {   # the words of a part's assembly path (its group) that say what it is
+    "printed": ("3d_printed", "3d printed", "printed", "print"),
+    "bought": ("purchase", "purchased", "bought", "standard", "vendor", "off-the-shelf", "ots"),
+    "machined": ("metal", "machined", "sheet", "cnc"),
+}
+
+
+def part_category(p: dict) -> str | None:
+    """printed, bought, machined or None, from the words in the part's group (the STEP's sub-assemblies, as the vendor sorted them)."""
+    g = (p.get("group") or "").lower().replace("-", "_")
+    for k, words in CATEGORIES.items():
+        if any(w.replace("-", "_") in g for w in words):
+            return k
+    return "bought" if p.get("kind") == "motors" else None
+
+
+BUILD_KEYS = {   # the URDF builder's options, kept in the robot's file (robot.json "build") so an export is made the same way again
+    "engine": ("auto", "own", "solidcraft"), "detail": ("normal", "fine", "coarse", "full"), "collision": ("parts", "hull", "decompose"),
+    "runner": ("none", "mujoco", "steel", "isaac"), "actuator": ("position", "pd_dc_motor", "mit"), "control": ("position", "mit"),
+}
+
+
+def clean_build(b) -> dict:
+    """{engine, detail, collision, runner, actuator, control, colors, chord, studio}: only known keys and values."""
+    b = b if isinstance(b, dict) else {}
+    out = {k: b[k] for k, ok in BUILD_KEYS.items() if b.get(k) in ok}
+    if isinstance(b.get("colors"), bool):
+        out["colors"] = b["colors"]
+    try:
+        if b.get("chord") not in (None, "") and 0 < float(b["chord"]) <= 5:
+            out["chord"] = float(b["chord"])
+    except (TypeError, ValueError):
+        pass
+    if isinstance(b.get("studio"), str) and b["studio"].strip():
+        out["studio"] = b["studio"].strip()[:120]
+    return out
+
+
+def clean_reference(r) -> str | None:
+    """A reference URDF's path (the vendor's), kept as typed (~ allowed); None when none."""
+    return r.strip()[:500] if isinstance(r, str) and r.strip() else None
+
+
+def clean_part_mass(d, valid) -> dict:
+    """{part id (str): {material?, fill? (0..1), kg?}}: a part's own material and fill, or its own mass."""
+    out = {}
+    for k, v in (d or {}).items():
+        try:
+            pid = int(k)
+        except (TypeError, ValueError):
+            continue
+        if pid not in valid or not isinstance(v, dict):
+            continue
+        e = {}
+        if v.get("kg") not in (None, "") and float(v["kg"]) > 0:
+            e["kg"] = float(v["kg"])
+        else:
+            if v.get("material") in materials():
+                e["material"] = v["material"]
+            if v.get("fill") not in (None, "") and 0 < float(v["fill"]) < 1:
+                e["fill"] = round(float(v["fill"]), 3)
+        if e and v.get("est"):   # (an estimate from its kind, not a value typed or from a datasheet)
+            e["est"] = True
+        if e:
+            out[str(pid)] = e
+    return out
+
+
+def part_mass_model(spec: dict):
+    """f(link, part ids) -> (a density each, kg each or None): each part's material (its own, else its link's) times its fill, or its own
+    mass. For urdf_builder.build / inertial."""
+    rho, pm = materials(), spec.get("part_mass") or {}
+
+    def f(L, ids):
+        base = rho.get(L.get("material") or "", 2700.0)
+        dens, kgs = [], []
+        for i in ids:
+            e = pm.get(str(i)) or {}
+            dens.append(rho.get(e.get("material") or "", base) * float(e.get("fill") or 1.0))
+            kgs.append(e.get("kg"))
+        return dens, (kgs if any(kgs) else None)
+
+    return f
+
+
+def clean_inertial(d):
+    """A link's given inertial (the reference's, taken over): {mass kg, com_mm [3] (CAD, as built), I [[3x3]] kg m² about the com in the
+    CAD's axes, from: where it came from}; None: from its parts."""
+    if not isinstance(d, dict):
+        return None
+    try:
+        m = float(d["mass"])
+        c = [float(x) for x in d["com_mm"]]
+        I = [[float(x) for x in r] for r in d["I"]]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if m <= 0 or len(c) != 3 or len(I) != 3 or any(len(r) != 3 for r in I):
+        return None
+    return {"mass": m, "com_mm": c, "I": I, "from": str(d.get("from") or "")[:200]}
+
+
 def clean_frame(f):
     """A link's frame as the spec keeps it: {z, x} (each +x… -z, joint, -joint or three numbers), or None (the CAD's axes)."""
     if not isinstance(f, dict):
@@ -136,6 +241,31 @@ class Model:
         return {int(k): {"hex": v.get("hex"), "faces": {int(f): h for f, h in (v.get("faces") or {}).items()}}
                 for k, v in json.loads(cf.read_text())["parts"].items()}
 
+    def exact_mass(self, log=print) -> dict:
+        """{part id: (vol m^3, com m, I m^5 about the com)} at unit density, exact from the STEP's solids: the scan's (parts.json), or
+        step_mass.py's for a scan made before (in a process of its own, ~30 s once; kept in the cache). {} when it cannot be read."""
+        if getattr(self, "_exact", None) is not None:
+            return self._exact
+        rows = {int(p["id"]): p["exact"] for p in self.parts if p.get("exact")}
+        if len(rows) < len(self.parts):
+            mf = self.cache / "mass.json"
+            if not mf.is_file():
+                log("exact masses from the STEP's solids (once)")
+                env = dict(os.environ)
+                env["PYTHONPATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH", "")])
+                r = subprocess.run([sys.executable, "-m", "model_crafter.step_mass", str(self.step), str(self.cache / "parts.json"), str(mf)],
+                                   capture_output=True, text=True, env=env)
+                if r.returncode != 0 or not mf.is_file():
+                    log(f"the exact masses not read (the meshes' are used): {(r.stdout + r.stderr).strip()[-300:]}")
+                    self._exact = {}
+                    return self._exact
+            rows.update({int(k): v for k, v in json.loads(mf.read_text())["parts"].items() if int(k) not in rows})
+        import numpy as np
+
+        self._exact = {k: (v["vol_mm3"] * 1e-9, np.asarray(v["com_mm"], float) * 1e-3, np.asarray(v["I_mm5"], float) * 1e-15)
+                       for k, v in rows.items() if v.get("vol_mm3", 0) > 0}
+        return self._exact
+
     def load(self, log=print) -> None:
         self.cache.mkdir(parents=True, exist_ok=True)
         pj, mz = self.cache / "parts.json", self.cache / "meshes.npz"
@@ -159,6 +289,7 @@ class Model:
                        "--workers", str(max(1, min(4, (os.cpu_count() or 2) // 2)))], log)
         self.info = json.loads(pj.read_text(encoding="utf-8"))
         self.parts = self.info["parts"]
+        self._exact = None   # (the exact masses: read again for this file)
         self.meshed = set(int(k[1:]) for k in np.load(mz).files if k[0] == "v")
         if not self.spec_file.is_file() and getattr(self, "spec_from", None):   # a start: a studio's cad_robot.json, or another robot.json
             self.load_spec(self.spec_from)
@@ -212,14 +343,20 @@ class Model:
             links.append({"name": clean_name(L.get("name")), "parts": [i for i in ids if i in valid],
                           "material": L.get("material") or "aluminium 6061-T6", "mass_kg": L.get("mass_kg") or None,
                           "parent": L.get("parent") or None, "joint": ({**new_joint(k), **J} if L.get("parent") else None), "color": L.get("color") or None,
-                          "frame": clean_frame(L.get("frame"))})
+                          "frame": clean_frame(L.get("frame")), "inertial": clean_inertial(L.get("inertial"))})
         colors = {}   # the colours bound to parts (by the person), carried over as the links' parts are
         for k, v in (s.get("colors") or {}).items():
             for j in (moved.get(int(k), []) if moved is not None else [int(k)]):
                 if j in valid:
                     colors[str(j)] = v
+        pmass = {}   # the parts' own masses, carried over as the colours are
+        for k, v in (s.get("part_mass") or {}).items():
+            for j in (moved.get(int(k), []) if moved is not None else [int(k)]):
+                if j in valid:
+                    pmass[str(j)] = v
         if links:
             self.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
+                         "part_mass": clean_part_mass(pmass, valid), "build": clean_build(s.get("build")), "reference": clean_reference(s.get("reference")),
                          "tip": clean_tip(s.get("tip"), {L["name"] for L in links})}
             if moved is not None:
                 self.save_spec()
@@ -227,7 +364,8 @@ class Model:
     def save_spec(self) -> None:
         self.out.mkdir(parents=True, exist_ok=True)
         tmp = self.spec_file.with_suffix(".tmp")
-        used = {i for L in self.spec["links"] for i in L["parts"]} | {int(k) for k in (self.spec.get("colors") or {})}
+        used = ({i for L in self.spec["links"] for i in L["parts"]} | {int(k) for k in (self.spec.get("colors") or {})}
+                | {int(k) for k in (self.spec.get("part_mass") or {})})
         out = {**self.spec, "source": {"file": str(self.step), "stamp": self.cache.name},   # the parts' identity: an edited file's are found again
                "refs": {str(p["id"]): {"name": p["name"], "vol_cm3": p["vol_cm3"], "bbox_mm": p["bbox_mm"]} for p in self.parts if p["id"] in used}}
         tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")

@@ -163,18 +163,35 @@ def _shell(v, f, density: float):
     return pr, trimesh.Trimesh(v, f, process=False), ok
 
 
-def inertial(parts: list[tuple[np.ndarray, np.ndarray]], density: float, mass_kg: float | None):
+def inertial(parts: list[tuple[np.ndarray, np.ndarray]], density, mass_kg: float | None, exact: list | None = None,
+             part_kg: list | None = None):
     """Mass, centre of mass and inertia about it (world axes) of closed parts at `density`; with `mass_kg` the density is scaled so the
-    total comes to it. -> (mass, com, I, warnings, merged mesh, the parts' meshes)"""
+    total comes to it. `exact`: a part's exact (volume m^3, com m, inertia m^5 about the com) at unit density from the STEP's solid
+    (model.exact_mass), or None: then from its mesh. `density`: one for all, or one a part (model.part_mass_model: each part's material
+    and fill). `part_kg`: a part's own mass (a datasheet's: a bought part modelled as a plain solid), spread over its shape, or None.
+    -> (mass, com, I, warnings, merged mesh, the parts' meshes)"""
     import trimesh
 
     warn, prs, ms = [], [], []
-    for v, f in parts:
-        pr, m, ok = _shell(v, f, density)
-        if not ok:
+    dens = list(density) if isinstance(density, (list, tuple)) else [float(density)] * len(parts)
+    for k, (v, f) in enumerate(parts):
+        d = float(dens[k])
+        pr, m, ok = _shell(v, f, d)
+        ex = exact[k] if exact else None
+        if ex is not None:   # (the solid's own numbers: the mesh only for the shapes)
+            vol, c, I5 = ex
+            pr = {"mass": vol * d, "center_mass": np.asarray(c, float), "inertia": np.asarray(I5, float) * d, "volume": vol}
+        elif not ok:
             warn.append("a part with no closed volume was replaced by its convex hull")
+        kg = part_kg[k] if part_kg else None
+        if kg and float(pr["mass"]) > 0:   # (its own mass over its shape: the inertia scaled with it, its centre kept)
+            sc = float(kg) / float(pr["mass"])
+            pr = {"mass": float(kg), "center_mass": np.asarray(pr["center_mass"], float), "inertia": np.asarray(pr["inertia"], float) * sc,
+                  "volume": float(pr["volume"])}
         prs.append(pr)
         ms.append(m)
+    if exact and any(e is None for e in exact):
+        warn.append(f"{sum(e is None for e in exact)} part(s) from their meshes (no exact solid found)")
     mass = sum(float(p["mass"]) for p in prs)
     if mass <= 0:
         raise ValueError("the parts have no volume")
@@ -329,12 +346,14 @@ def _rgba(hx: str) -> str:
 
 
 def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict, *, collision: str | None = None,
-          visual_max_tris: int | None = None, colors: dict | None = None) -> dict:
+          visual_max_tris: int | None = None, colors: dict | None = None, exact: dict | None = None, part_mass=None) -> dict:
     """Write `out`/<name>.urdf and the meshes; -> {urdf, links: [...], warnings}. `meshes` gives v{id} (metres) and f{id} (triangles)
     per part (an npz); `parts_info` the scan's part records (for the names); `materials` {name: {rho}}. `collision` and
     `visual_max_tris` (the module's docstring): the arguments, else the spec's keys of those names, else "parts" and VISUAL_MAX_TRIS.
     `colors` ({part id: {hex, faces}}, model.part_colors): each link's visual split by colour, a mesh and a <material> a colour
-    (the parts' and their faces' colours); None: one uncoloured visual a link, as before."""
+    (the parts' and their faces' colours); None: one uncoloured visual a link, as before. `exact` ({part id: (vol m^3, com m, I m^5)},
+    model.exact_mass): the masses and inertias from the STEP's solids; None: from the meshes. `part_mass` (f(link) -> (densities a
+    part, kg a part or None), model.part_mass_model): the parts' own materials, fills and masses; None: the link's material for all."""
     import trimesh
 
     order = check(spec)
@@ -364,8 +383,13 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
             raise ValueError(f"link {ln}: part {missing[0]} has no mesh yet (Load all parts first)")
         mat = materials.get(L.get("material") or "") or {}
         rho = float(mat.get("rho") or L.get("density") or 2700.0)
-        mass, com, I, warn, merged, part_meshes = inertial([(meshes[f"v{i}"].astype(float), meshes[f"f{i}"]) for i in ids], rho,
-                                                           L.get("mass_kg") or None)
+        dens, kgs = part_mass(L, ids) if part_mass else (rho, None)   # (each part's own material, fill or mass; else the link's)
+        mass, com, I, warn, merged, part_meshes = inertial([(meshes[f"v{i}"].astype(float), meshes[f"f{i}"]) for i in ids], dens,
+                                                           L.get("mass_kg") or None, [exact.get(i) for i in ids] if exact else None, kgs)
+        if L.get("inertial"):   # (a given inertial, the reference's: mass, centre and inertia as they are; the parts only for the shapes)
+            gi = L["inertial"]
+            mass, com, I = float(gi["mass"]), np.asarray(gi["com_mm"], float) * 1e-3, np.asarray(gi["I"], float)
+            warn = list(warn) + [f"its inertial given ({gi.get('from') or 'typed'})"]
         to_link = lambda m: trimesh.Trimesh(np.asarray(m.vertices) - o, m.faces, process=False)  # noqa: E731  (the link's frame)
         shift = to_link(merged)
         visuals = []   # [(path, #rrggbb or None, mesh)]

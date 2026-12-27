@@ -111,6 +111,14 @@ def xcaf_leaves(st):
     return out
 
 
+def exact_props(g) -> dict:
+    """{vol_mm3, com_mm, I_mm5} from a GProp_GProps of a part's solid (unit density; the inertia about the centre of mass, world
+    axes): the exact mass properties, times a density (step_mass.py reads them for a scan made before)."""
+    m, c, M = g.Mass(), g.CentreOfMass(), g.MatrixOfInertia()
+    s = -1.0 if m < 0 else 1.0
+    return {"vol_mm3": abs(m), "com_mm": [c.X(), c.Y(), c.Z()], "I_mm5": [[s * M.Value(i, j) for j in (1, 2, 3)] for i in (1, 2, 3)]}
+
+
 def scan_ocp(path: Path, out: Path, log=print) -> dict:
     """A STEP read straight by OpenCASCADE (cadquery-ocp): the assembly tree with the parts' names, every part tessellated
     (BRepMesh, threads inside): the list AND the display meshes in one go (gmsh's meshing of a whole assembly stalled)."""
@@ -209,7 +217,8 @@ def scan_ocp(path: Path, out: Path, log=print) -> dict:
         leaf = re.sub(r"\.(step|stp)$", "", nm, flags=re.I) or f"(unnamed part {i})"
         parts.append(dict(id=pid, tag=pid, name=leaf, group=group, vol_cm3=round(vol, 3), kind=_kind(leaf, vol),
                           ext_mm=[round(x1 - x0, 1), round(y1 - y0, 1), round(z1 - z0, 1)],
-                          bbox_mm=[round(x, 1) for x in (x0, y0, z0, x1, y1, z1)], tris=int(len(arrays[f"f{pid}"])), faces=fid, path=chain))
+                          bbox_mm=[round(x, 1) for x in (x0, y0, z0, x1, y1, z1)], tris=int(len(arrays[f"f{pid}"])), faces=fid, path=chain,
+                          exact=exact_props(props)))
     log(f"{len(parts)} parts tessellated ({time.time() - t0:.0f} s)")
     return _save(out, parts, arrays, str(path))
 
@@ -859,11 +868,12 @@ class PartsView:
                 if (self.poses or self.offsets) and it.get("parts"):
                     T = self.placement(it["parts"][0])
                     c, R = T[:3, :3] @ c + T[:3, 3], T[:3, :3] @ R
-                ln = size * 0.12
+                ln = size * 0.12 * float(it.get("scale", 1.0))
                 for i, col in enumerate(((230, 50, 50), (40, 170, 70), (50, 100, 235))):
                     self.axis_handles.append(self.server.scene.add_line_segments(
-                        f"/cadparts/frame{k}_{i}", np.array([[c, c + R[:, i] * ln]]), colors=col, line_width=5.0))
-                    self.axis_handles.append(self.server.scene.add_label(f"/cadparts/frame{k}_{i}l", "xyz"[i], position=tuple(c + R[:, i] * ln * 1.08)))
+                        f"/cadparts/frame{k}_{i}", np.array([[c, c + R[:, i] * ln]]), colors=col, line_width=5.0 if it.get("axis_labels", True) else 3.0))
+                    if it.get("axis_labels", True):
+                        self.axis_handles.append(self.server.scene.add_label(f"/cadparts/frame{k}_{i}l", "xyz"[i], position=tuple(c + R[:, i] * ln * 1.08)))
                 if it.get("label"):
                     self.axis_handles.append(self.server.scene.add_label(f"/cadparts/frame{k}_l", str(it["label"]), position=tuple(c - R[:, 2] * ln * 0.25)))
                 continue

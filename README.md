@@ -111,6 +111,58 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
   collisions (a hull a part, or one a link: what MuJoCo and Isaac Sim collide anyway). On the reBot: 114 → 8 links, 1.53 M → 175 k
   visual faces, 41 → 12 MB; robot-studio's view moves the robot in 3.4 ms a frame instead of 32 (viser's URDF moves a node a joint),
   MuJoCo steps 4x faster; the physics is unchanged.
+- **Masses of a simplified STEP** (Evaluate → Mass): a vendor's STEP is simplified, so a part's volume times a density is often
+  not its mass. A bought part (a motor, a bearing) is a plain solid where the real one is a housing with windings, magnets and air;
+  a printed part is solid where the print is walls and infill. The parts are sorted by the STEP's own groups (printed, bought,
+  machined): printed parts take a filament and a fill, bought parts their datasheet mass (one a kind, for every copy; spread over
+  the part's exact shape, so its inertia keeps its form), the rest a material; any selection can take a material, a fill or a mass.
+  Volumes, centres and inertias are exact (the STEP's solids). On the reBot: 7.34 kg with everything aluminium, 4.64 kg with the
+  printed parts PLA at 50 % fill, the Damiao motors at their listed 0.375 and 0.300 kg and the bearings and rail steel (Seeed's
+  own URDF: 4.93 kg; the 253 screws left out of the links weigh about 0.2 kg more).
+- **One view at a time**: the open command is a tab beside the Assembly and Robot navigators (its OK, Apply, Cancel there); each
+  takes the panel's whole height, none is stacked on another, and a long command is split into tabs across its top (Link: Parts,
+  Frame, End effector, Mass; Mass: Links, Printed, Bought, Machined, Selection; Create URDF: Engine, Simplify, Simulation, Reference,
+  Result). The 3D view shows what the step needs: the detected axes while exploring the assembly or editing a link, a joint or a
+  measure; elsewhere the parts, the joints' arrows and every link's origin frame (the open link's larger, the tool frame tcp).
+  Over the view: ⌀ Axes (everywhere) and ⊥ Frames (all, the open link's, none).
+- **First mass estimates**: each part from its exact volume and a density for its kind (printed: PLA at 50 % fill; a motor:
+  2.9 g/cm³, an actuator's mass over its outer solid, as Damiao's 43xx have it; bearings, rails, gears, pins: steel; machined:
+  aluminium), marked "estimate" until a datasheet's mass or your own replaces it; a link's typed mass is marked "typed" (it replaces
+  its parts' masses). On the reBot the estimates alone give 5.06 kg (Seeed's URDF: 4.93 kg; the motors 0.372 and 0.287 kg against
+  the listed 0.375 and 0.300).
+- **Reference URDF kept with the robot** (Check Robot → Reference): the vendor's URDF compared with the definition all along (no
+  URDF built): each joint's place, its sense, its limits and drive, each link's mass, the robot's facing; **Make it agree** flips the
+  joints that turn the other way, turns the base's frame, takes the reference's limits, efforts and speeds, and (if asked) its link
+  masses. The reBot then agrees with Seeed's URDF but for two link masses.
+- **Motors** (Joint → Drive → motor; Check Robot → Motors): robot-studio's actuator library (robotnode/actuator_library.yaml,
+  datasheet numbers with their sources). The motor on each joint's bore is found by its part's name (the reBot: DM-J4340P on j1–j3,
+  DM-J4310 on j4–j6); a joint's motor gives it its torque limit and speed, the motor parts their mass, and the drive file its armature
+  (rotor inertia × ratio²: 0.032 and 0.0018 kg·m²), friction and damping (the library's estimates where no datasheet gives them).
+- **Agreeing with the vendor's URDF**: Make it agree can also take the reference's joint frames and points (the URDF's joint origins
+  and link lengths as its) and its link inertias (mass, centre, inertia given to each link; the reference's extra joints, a gripper's
+  fingers, with the last link). The URDF made is then checked against the reference number by number (`review.agreement`): each joint's
+  origin, frame, sense, link length, limits, torque and speed, each link's mass, centre and inertia. On the reBot, after Make it agree
+  with every option: every origin and frame 0 mm and 0° off, lengths 20.08 / 264 / 248.54 / 78.31 mm as Seeed's, masses, centres and
+  inertias equal (4.929 kg), torques 27 and 7 N·m. Without them, the CAD's own joints already give Seeed's link lengths to 0.1 mm.
+- **Reproducible**: everything a robot is made from (links, joints, frames, tip, part masses, motors, given inertials, the reference,
+  the builder's options) is in robot.json; the export puts a copy beside the URDF (robot/<name>.model-crafter.json) and Export to
+  Studio as the project's cad.spec (cad_robot.json). `python -m model_crafter build STEP --spec robot.json --out DIR` makes it again
+  without the page; on the reBot the URDF and the drive file came out byte for byte the same.
+- **The builder's options in the robot's file**: engine, visual detail, collision, simulator, drives, controller, colours, the
+  studio folder and the reference are kept in robot.json, so an export is made the same way again.
+- **Check Robot** (Evaluate → Check Robot, and the workflow bar): the robot reviewed (`review.py`), each finding with its step, why,
+  and a button to its fix: ✗ wrong (a simulator would be fed nonsense), ⚠ most likely wrong, ⓘ worth a look. Links: links with no
+  parts, structural parts in none, screws left out (their mass). Joints: off every bore, default ±180° limits, every joint on the
+  default drive, a joint that cannot hold the arm as built. Frames and tip: the robot facing CAD −x or ±y instead of its +x (with an
+  Apply that turns the base's frame), a frame whose x and z are along each other, no tool point. Mass: printed parts weighed as
+  solid, bought parts with no datasheet mass, a link whose density is outside 300–8000 kg/m³. The workflow bar takes its states from
+  these (a step ! when it has a warning; Frames · tip is a step of its own); a URDF is out of date when anything it is made of
+  changes (links, joints, frames, tip, masses, colours).
+- **URDF checks and a reference** (Create URDF): the checks (✓ / ✗) and the URDF's warnings (too many URDF links or visual faces for
+  the studio's view, a link of under a gram, an inertia too big for the link's size). Given the vendor's own URDF, each moving joint
+  is compared in order: where its axis is, and the sense it turns (with the reference turned about z to fit: a robot built facing
+  another way is the same robot), and the mass each carries. On the reBot it finds j3–j6 turning the other way from Seeed's URDF
+  (flip them to match the real motors), the robot turned 180°, and the mass.
 - **Edit the assembly** (Assembly → Delete Parts, Move / Rotate, Replace Part, Insert Part, Undo Edit): done on the server with
   OpenCascade (`assembly_edit.py`), on the STEP itself: each edit writes a new version (`DIR/steps/<file>.eN.step`) and opens it;
   the robot's links are carried over exactly (the edit moves the robot's record of the parts it moved); Undo Edit opens the
@@ -124,10 +176,12 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
 
 | engine | masses and inertias | URDF links | needs |
 |---|---|---|---|
-| own (`urdf_builder`) | from the parts' meshes (a part whose mesh is not a closed solid: its convex hull, with a warning) | one a robot link, its parts' meshes merged; collision hulls | nothing more |
-| [SolidCraft](https://github.com/tangency-labs/solidcraft) | exact, from the solids | one a part placement, fixed to its robot link | its command line: `python tools/get_solidcraft_cli.py` |
+| own (`urdf_builder`) | exact, from the STEP's solids (OpenCascade's BRepGProp: `step_mass.py`, kept in the cache; a part with no solid found: from its mesh) | one a robot link; collision hulls | nothing more |
+| [SolidCraft](https://github.com/tangency-labs/solidcraft) | exact, from the solids | one a part placement, folded into its robot link | its command line: `python tools/get_solidcraft_cli.py` |
 
-*auto* uses SolidCraft when its command line is there. The SolidCraft engine reads the STEP itself (a few minutes the first time,
+*auto* uses the own engine. On the reBot both agree to 0.01 % on every link's mass, centre of mass and inertia (7.338 kg); the
+own engine takes 5 s, SolidCraft 44 s. The meshes alone were 1.7 % heavy in all, a part up to 85 % off (a mesh that is not a
+closed solid). SolidCraft stays for the edit round trip and as a second opinion. The SolidCraft engine reads the STEP itself (a few minutes the first time,
 seconds after), matches its placements to the parts here by name, volume and box, puts each link's parts into a component of its
 own, deletes the parts in no link, gives each link a material (its density, or the typed mass over its volume), makes the joints
 as built at their axes, and exports.

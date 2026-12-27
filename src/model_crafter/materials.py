@@ -5,6 +5,10 @@ MATERIALS = {
     "aluminium 7075-T6": dict(E=71.7e9, nu=0.33, rho=2810.0, yield_=503e6),
     "aluminium A356-T6 (cast)": dict(E=72.4e9, nu=0.33, rho=2670.0, yield_=165e6),
     "steel S355": dict(E=210e9, nu=0.30, rho=7850.0, yield_=355e6),
+    # an estimate for a bought actuator modelled as its outer shape (a vendor's STEP): its mass over that solid's volume. Damiao's
+    # DM-J4340P (about 375 g over 128 cm3) and DM-J4310 (about 300 g over 99 cm3) both come to about 2.9-3.0 g/cm3; a datasheet's
+    # mass is better (Mass -> Bought parts)
+    "actuator, effective (estimate)": dict(E=70e9, nu=0.33, rho=2900.0, yield_=150e6, note="A motor with its gearbox and driver as its outer solid: about 2.9 g/cm3 (Damiao 43xx). For a mass estimate only."),
     "stainless 304": dict(E=193e9, nu=0.29, rho=8000.0, yield_=215e6),
     "titanium Ti-6Al-4V": dict(E=114e9, nu=0.34, rho=4430.0, yield_=880e6),
     "magnesium AZ91D": dict(E=45e9, nu=0.35, rho=1810.0, yield_=160e6),

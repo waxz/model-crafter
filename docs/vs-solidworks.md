@@ -42,7 +42,7 @@ is from its own feature list (`solidcraft-cli commands`, 1 247 commands) and wha
 | Measure | ✓ | ◐ between two axes only | ✓ `inspect.measure` |
 | Temporary axes (every cylinder's axis) | ✓ | ✓ coaxial faces of several parts as one axis, listed under each part it goes through (in the Assembly navigator), filtered, drawn, measured | ◐ hole and round-face origins when picking |
 | Section view | ✓ | ✗ | ✓ `inspect.section` (saved sections, measured) |
-| Mass properties | ✓ | ◐ per robot link, from the meshes | ✓ exact, per body and assembly (`assembly.mass_properties`) |
+| Mass properties | ✓ | ✓ per robot link, exact from the solids | ✓ exact, per body and assembly (`assembly.mass_properties`) |
 | Interference, clearance | ✓ | ✗ | ✓ `inspect.interference`, `inspect.clearance` |
 | Bill of materials | ✓ | ✗ (robot-studio's BOM check) | ✓ `assembly.bom` |
 
@@ -73,7 +73,7 @@ is from its own feature list (`solidcraft-cli commands`, 1 247 commands) and wha
 |---|---|---|---|
 | Links from the assembly's parts | ◐ the URDF exporter add-in (sw_urdf_exporter) | ✓ from sub-assemblies, by hand, by right click; a link's parts list | ✓ one link a component |
 | Joint axes found from the geometry | ◐ the add-in's reference axes | ✓ detected axes, "joints from axes"; an axis picked in the 3D view (its line, or a part near its bore) set as a joint's axis | ◐ faces and holes picked |
-| Masses and inertia | ✓ exact | ◐ meshes (own engine) · ✓ exact (SolidCraft engine) | ✓ exact |
+| Masses and inertia | ✓ exact | ✓ exact from the solids (both engines: OpenCascade, SolidCraft) | ✓ exact |
 | Link frames (x, y, z of each link) | ◐ the add-in's coordinate systems, made by hand | ✓ the robot's frame, z along the joint, or chosen axes; the base's frame turns the robot; drawn in the view | ◐ z along the joint (its export) |
 | Tool frame (TCP) | ◐ a coordinate system | ✓ a point and a frame on the end-effector link: a `tcp` link, robotnode's tip | ✗ |
 | URDF export | ◐ the add-in (ROS 1 layout) | ✓ two engines, one URDF link a robot link, light visuals, convex collisions; robot folder with a robotnode config | ✓ `file.export_urdf` (also MJCF, SDF; a link a part) |

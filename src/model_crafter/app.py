@@ -13,7 +13,9 @@ what a click there changed (events "view" and "picked").
     POST /api/links_from_subs    {skip_small} -> spec
     POST /api/auto_joints        -> spec, said
     POST /api/pick               {link: k | null} -> picking the faces of link k's joint in the 3D view (or stop)
-    POST /api/masses             -> each link's mass, centre of mass, inertia (from the meshes)
+    POST /api/reference          {op: compare | agree, path?, what?} -> the robot against its reference URDF, or made to agree
+    POST /api/review             -> the robot reviewed: findings {level, step, title, detail, fix} (review.py)
+    POST /api/masses             -> each link's mass, centre of mass, inertia (exact, from the STEP's solids)
     POST /api/export             {engine, runner, chord, collision} -> started; event "job" as it goes and when done
     GET  /api/step               the STEP open now (a download: to edit it in SolidCraft)
     POST /api/edit               {ops: [...]} the assembly edited on the server (assembly_edit.py: delete, move, replace, insert): a new
@@ -45,7 +47,7 @@ import numpy as np
 
 from model_crafter import export as ex
 from model_crafter import solidcraft
-from model_crafter.model import Model, auto_joints, clean_frame, clean_name, clean_tip, links_from_subs, materials, new_joint
+from model_crafter.model import Model, auto_joints, clean_build, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, links_from_subs, materials, new_joint, part_category, part_mass_model
 
 WEB = Path(__file__).resolve().parent / "web"
 REPO = Path(__file__).resolve().parents[2]
@@ -164,7 +166,7 @@ class Crafter:
         self.ApiError = ApiError
         self.model = model
         self.ui = _webui_class()(title="model-crafter", panel=WEB / "panel.html", static=WEB, host=host, port=port,
-                        panel_width=480, allowed_hosts=list(allowed_hosts) or None)
+                        panel_width=540, allowed_hosts=list(allowed_hosts) or None)
         web = solidcraft_web()
         self.ui.mounts = {"/solidcraft/": web} if web else {}
         self.view = _view_class()(_Scene(self.ui.viser), self)
@@ -177,6 +179,7 @@ class Crafter:
         self.tint_on = False
         self.step_colors = None   # the STEP's colours (step_colors.py), read after the file
         self.arrows = "open"
+        self.frames_on = "all"   # the links' origin frames in the 3D view: all, open, off
         self.open_link = 0
         self.pre_iso = None   # the parts shown before Isolate (Exit Isolation shows them again)
         self.sim = None   # the joint simulator (sim.JointSim), made on its first use
@@ -214,6 +217,7 @@ class Crafter:
                 self._stamp = self._file_stamp(m.step)
             self.step_colors = None
             threading.Thread(target=self._read_colors, daemon=True).start()
+            threading.Thread(target=self._read_exact, daemon=True).start()
             self.draw_tint()
             self.draw_arrows()
             self._say(f"{len(m.parts)} parts")
@@ -398,23 +402,31 @@ class Crafter:
         self.view.show_axes(items)
 
     def frame_items(self) -> list:
-        """The open link's frame (and the end effector's, when the open link is the tip), drawn when frames are on."""
+        """The links' origin frames as the URDF will have them (x red, y green, z blue): every link's (frames_on "all"), the open one's
+        larger and named; the tool frame (tcp) on the end effector. "open": the open link's only; "off": none."""
         from model_crafter.frames import chain_end, frame_matrix
 
-        spec, out = self.model.spec, []
-        if not getattr(self, "frames_on", True) or not (0 <= self.open_link < len(spec["links"])):
+        spec, out, mode = self.model.spec, [], getattr(self, "frames_on", "all")
+        if mode == "off":
             return out
-        L = spec["links"][self.open_link]
-        at = (L["joint"] or {}).get("origin_mm") if L.get("parent") else (spec.get("origin_mm") or [0, 0, 0])
-        try:
-            R = frame_matrix(L["frame"], L.get("joint")) if L.get("frame") else frame_matrix(spec["links"][0].get("frame"))
-        except ValueError:
-            return out
-        out.append({"R": R.tolist(), "origin_mm": at, "label": f"{L['name']} frame", "parts": L["parts"]})
+        base = spec["links"][0].get("frame")
         tip = spec.get("tip") or {}
-        if (tip.get("link") or chain_end(spec)) == L["name"] and (tip.get("point_mm") is not None or tip.get("frame")):
-            Rt = frame_matrix(tip["frame"]) if tip.get("frame") else R
-            out.append({"R": Rt.tolist(), "origin_mm": tip.get("point_mm") if tip.get("point_mm") is not None else at, "label": "tcp", "parts": L["parts"]})
+        end = tip.get("link") or chain_end(spec)
+        for k, L in enumerate(spec["links"]):
+            if mode == "open" and k != self.open_link:
+                continue
+            at = (L["joint"] or {}).get("origin_mm") if L.get("parent") else (spec.get("origin_mm") or [0, 0, 0])
+            try:
+                R = frame_matrix(L["frame"], L.get("joint")) if L.get("frame") else frame_matrix(base)
+            except ValueError:
+                continue
+            big = k == self.open_link
+            out.append({"R": R.tolist(), "origin_mm": at, "label": L["name"] if big else "", "parts": L["parts"], "scale": 1.0 if big else 0.55,
+                        "axis_labels": big})
+            if L["name"] == end and (tip.get("point_mm") is not None or tip.get("frame")):
+                Rt = frame_matrix(tip["frame"]) if tip.get("frame") else R
+                out.append({"R": Rt.tolist(), "origin_mm": tip.get("point_mm") if tip.get("point_mm") is not None else at, "label": "tcp", "parts": L["parts"],
+                            "scale": 0.7, "axis_labels": False})
         return out
 
     # ---------------------------------------------------------------- the robot's links and the joint simulator
@@ -438,18 +450,56 @@ class Crafter:
                 groups[p["id"]] = max(v, key=v.get) if v else "(none)"
         return groups
 
+    def mass_parts(self) -> list:
+        """The robot's parts (those in links) for the Mass dialog: category, exact volume, own material / fill / mass, its mass now."""
+        spec, rho = self.model.spec, materials()
+        pm, ex = spec.get("part_mass") or {}, self.exact_now()
+        link_of = {pid: L for L in spec["links"] for pid in L["parts"]}
+        out = []
+        for pid, L in link_of.items():
+            p = self.model.part(pid)
+            if not p:
+                continue
+            vol = ex[pid][0] * 1e6 if pid in ex else float(p.get("vol_cm3") or 0)   # cm³
+            e = pm.get(str(pid)) or {}
+            kg = e.get("kg") or vol * 1e-6 * rho.get(e.get("material") or L.get("material") or "", 2700.0) * float(e.get("fill") or 1.0)
+            out.append({"id": pid, "name": p["name"], "group": p.get("group", ""), "category": part_category(p), "link": L["name"], "kind": p.get("kind"),
+                        "vol_cm3": round(vol, 3), "own": e, "kg": round(float(kg), 5), "link_material": L.get("material")})
+        return out
+
+    def exact_now(self) -> dict:
+        """The exact masses when they are read already ({} until then: the reading runs in the background after the file)."""
+        ex = getattr(self.model, "_exact", None)
+        return ex or {}
+
+    def _read_exact(self) -> None:
+        try:
+            self.model.exact_mass(log=self._say)
+        except Exception as e:  # noqa: BLE001
+            self._say(f"exact masses: {e}")
+        self._mass_cache = {}
+        self._sim_sync()
+
     def link_masses(self) -> dict:
-        """{link: (kg, centre of mass m, as built)} from the meshes and each link's material or typed mass (kept per link)."""
+        """{link: (kg, centre of mass m, as built)} from the STEP's solids (exact; the meshes until they are read) and each link's
+        material or typed mass (kept per link)."""
         from model_crafter import urdf_builder as ub
 
-        z, rho, out = self.model.meshes(), materials(), {}
+        z, out = self.model.meshes(), {}
         for L in self.model.spec["links"]:
-            key = (tuple(L["parts"]), L.get("material"), L.get("mass_kg"))
+            pm = self.model.spec.get("part_mass") or {}
+            key = (tuple(L["parts"]), L.get("material"), L.get("mass_kg"), bool(self.exact_now()), tuple(str(pm.get(str(i))) for i in L["parts"]),
+                   str(L.get("inertial")))
             if self._mass_cache.get(L["name"], (None,))[0] != key:
                 ids = [i for i in L["parts"] if f"v{i}" in z.files]
                 if ids:
-                    m, com, *_ = ub.inertial([(z[f"v{i}"].astype(float), z[f"f{i}"]) for i in ids], rho.get(L.get("material") or "", 2700.0), L.get("mass_kg") or None)
+                    ex = self.exact_now()
+                    dens, kgs = part_mass_model(self.model.spec)(L, ids)
+                    m, com, *_ = ub.inertial([(z[f"v{i}"].astype(float), z[f"f{i}"]) for i in ids], dens, L.get("mass_kg") or None,
+                                             [ex.get(i) for i in ids] if ex else None, kgs)
                     val = (float(m), [float(x) for x in com])
+                    if L.get("inertial"):   # (given: the reference's)
+                        val = (float(L["inertial"]["mass"]), [float(x) * 1e-3 for x in L["inertial"]["com_mm"]])
                 else:
                     val = (0.0, [0.0, 0.0, 0.0])
                 self._mass_cache[L["name"]] = (key, val)
@@ -662,6 +712,8 @@ class Crafter:
                 self.arrows = b.get("mode") if b.get("mode") in ("off", "open", "all") else "open"
                 if "open_link" in b:
                     self.open_link = int(b["open_link"])
+                if "frames" in b:   # (the links' origin frames: all, the open one, none)
+                    self.frames_on = b["frames"] if b["frames"] in ("all", "open", "off") else "all"
                 self.draw_arrows()
             else:
                 raise E(f"view: unknown op {op}")
@@ -794,11 +846,12 @@ class Crafter:
                 links.append({"name": n, "parts": sorted({int(i) for i in L.get("parts") or [] if int(i) in valid}), "material": L.get("material") or "aluminium 6061-T6",
                               "mass_kg": float(L["mass_kg"]) if L.get("mass_kg") else None, "parent": L.get("parent") or None,
                               "joint": ({**new_joint(k), **J, "name": clean_name(J.get("name"), f"j{k}")} if J else None),
-                              "color": L.get("color") if HEX.fullmatch(str(L.get("color") or "")) else None, "frame": clean_frame(L.get("frame"))})
+                              "color": L.get("color") if HEX.fullmatch(str(L.get("color") or "")) else None, "frame": clean_frame(L.get("frame")), "inertial": clean_inertial(L.get("inertial"))})
             colors = {str(int(k)): v.lower() for k, v in (s.get("colors") or {}).items() if int(k) in valid and HEX.fullmatch(str(v))}
             with self.lock:
                 self.model.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
-                                   "tip": clean_tip(s.get("tip"), names)}
+                                   "tip": clean_tip(s.get("tip"), names), "part_mass": clean_part_mass(s.get("part_mass"), valid),
+                                   "build": clean_build(s.get("build")), "reference": clean_reference(s.get("reference"))}
                 self.model.save_spec()
             if "open_link" in b:
                 self.open_link = int(b["open_link"])
@@ -806,6 +859,74 @@ class Crafter:
             self.draw_arrows()
             self._sim_sync()
             return {"spec": self.model.spec}
+
+        @ui.post("/api/review")
+        def review_now(b):
+            """The robot's definition reviewed (review.py): what is wrong or doubtful, the step it belongs to and its fix."""
+            self._need()
+            from model_crafter import review
+
+            axes = self.last_axes or self.model.axes(4.0, False)
+            with self.lock:
+                spec = self.model.spec
+            return {"findings": review.review_spec(self.model, spec, self.link_masses(), axes)}
+
+        @ui.post("/api/motors")
+        def motors_api(b):
+            """{op: list | set | auto, joint?, motor?}: the actuator library's motors, the one each joint's bore holds (by its part's name),
+            and a joint's motor set (its torque, speed, the motor parts' mass; the drive file's armature, friction, damping)."""
+            self._need()
+            from model_crafter import motors
+
+            axes = self.last_axes or self.model.axes(4.0, False)
+            op = b.get("op") or "list"
+            if op in ("set", "auto"):
+                with self.lock:
+                    spec = self.model.spec
+                    if op == "auto":
+                        for jn, sg in motors.suggest(self.model, spec, axes).items():
+                            if sg.get("motor"):
+                                motors.apply(spec, self.model, jn, sg["motor"], axes)
+                    else:
+                        motors.apply(spec, self.model, str(b.get("joint")), b.get("motor") or None, axes)
+                    spec["part_mass"] = clean_part_mass(spec.get("part_mass"), {p["id"] for p in self.model.parts})
+                    self.model.save_spec()
+                self._mass_cache = {}
+                self._sim_sync()
+            cat = motors.catalog()
+            joints = {L["joint"]["name"]: L["joint"].get("motor") for L in self.model.spec["links"] if L.get("joint") and L.get("parent")}
+            pre = {j: motors.preset(m) for j, m in joints.items() if m}
+            return {"catalog": cat, "suggest": motors.suggest(self.model, self.model.spec, axes) if cat else {}, "joints": joints,
+                    "presets": {j: {k: p[k] for k in ("name", "ratio", "peak_torque", "rated_torque", "armature", "friction", "damping", "mass", "estimated", "source")}
+                                for j, p in pre.items() if p},
+                    "library": bool(cat), "spec": self.model.spec if op != "list" else None}
+
+        @ui.post("/api/reference")
+        def reference(b):
+            """{op: compare | agree, path?, what?: [senses, facing, limits, masses]}: the robot against its reference URDF (the spec's,
+            or path), or the spec changed to agree with it."""
+            self._need()
+            from model_crafter import review
+
+            path = clean_reference(b.get("path")) or self.model.spec.get("reference")
+            if not path:
+                raise E("no reference URDF: type its path")
+            if not Path(path).expanduser().is_file():
+                raise E(f"no file {path}")
+            if b.get("op") == "agree":
+                with self.lock:
+                    spec, done = review.make_agree(self.model.spec, self.link_masses(), Path(path), list(b.get("what") or []))
+                    spec["reference"] = path
+                    self.model.spec = spec
+                    self.model.save_spec()
+                self._mass_cache = {}
+                self.draw_arrows()
+                self._sim_sync()
+                return {"spec": self.model.spec, "done": done, "compare": review.compare_spec(self.model.spec, self.link_masses(), Path(path))}
+            c = review.compare_spec(self.model.spec, self.link_masses(), Path(path))
+            for r in c["rows"]:
+                r["limits"] = [list(x) if x else None for x in r["limits"]]
+            return {"compare": c}
 
         @ui.post("/api/links_from_subs")
         def from_subs(b):
@@ -843,17 +964,24 @@ class Crafter:
             from model_crafter import urdf_builder as ub
 
             z = self.model.meshes()
-            rho = materials()
             rows = []
             for L in self.model.spec["links"]:
                 ids = [i for i in L["parts"] if f"v{i}" in z.files]
                 if not ids:
                     rows.append({"link": L["name"], "parts": 0})
                     continue
-                m, com, I, warn, _, _ = ub.inertial([(z[f"v{i}"].astype(float), z[f"f{i}"]) for i in ids], rho.get(L.get("material") or "", 2700.0), L.get("mass_kg") or None)
+                ex = self.model.exact_mass(log=self._say)   # (waits for the exact masses: a few seconds the first time)
+                dens, kgs = part_mass_model(self.model.spec)(L, ids)
+                m, com, I, warn, _, _ = ub.inertial([(z[f"v{i}"].astype(float), z[f"f{i}"]) for i in ids], dens, L.get("mass_kg") or None,
+                                                    [ex.get(i) for i in ids] if ex else None, kgs)
+                if L.get("inertial"):   # (given: the reference's)
+                    m, com, I = float(L["inertial"]["mass"]), np.asarray(L["inertial"]["com_mm"], float) * 1e-3, np.asarray(L["inertial"]["I"], float)
+                    warn = list(warn) + [f"given: {L['inertial'].get('from') or 'typed'}"]
                 rows.append({"link": L["name"], "parts": len(ids), "mass_kg": round(float(m), 4), "com_mm": [round(float(x) * 1e3, 1) for x in com],
+                             "given": bool(L.get("inertial")),
                              "inertia_diag": [float(f"{I[i, i]:.4g}") for i in range(3)], "warnings": warn})
-            return {"links": rows, "total_kg": round(sum(r.get("mass_kg") or 0 for r in rows), 4)}
+            return {"links": rows, "total_kg": round(sum(r.get("mass_kg") or 0 for r in rows), 4),
+                    "source": "exact, from the STEP's solids" if self.model.exact_mass() else "from the meshes", "parts": self.mass_parts()}
 
         @ui.get("/api/step")
         def step(q):
@@ -947,7 +1075,7 @@ class Crafter:
                     r = ex.export(self.model, b.get("engine") or "auto", b.get("runner") or "none", float(b.get("chord") or 0.1), b.get("collision") or "parts",
                                   colors=b.get("colors", True) is not False, studio=(b.get("studio") or None),
                                   actuator=b.get("actuator") or "position", control=b.get("control") or "position",
-                                  detail=b.get("detail") or "normal",
+                                  detail=b.get("detail") or "normal", reference=(b.get("reference") or "").strip() or None,
                                   log=lambda s: (self.job["log"].append(s), self.ui.publish("job", {"state": "running", "log": s, "elapsed": time.time() - self.job["t0"]})))
                     self.job = {"state": "done", "result": r}
                 except Exception as e:  # noqa: BLE001

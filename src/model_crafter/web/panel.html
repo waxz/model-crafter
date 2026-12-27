@@ -39,6 +39,7 @@
   </div>
   <div class="rb-row" data-row="evaluate" hidden>
     <div class="rb-grp"><div class="rb-cmds">
+      <button class="rb-big" data-cmd="review" data-icon="check" title="what is wrong or doubtful in the robot (links, joints, frames, tip, masses), each with its fix">Check Robot</button>
       <button class="rb-big" data-cmd="measure" data-icon="measure" title="the angle and distance between two axes">Measure</button>
       <button class="rb-big" data-cmd="mass" data-icon="mass" title="each link's mass, centre of mass and inertia">Mass Properties</button>
       <button class="rb-big" data-cmd="tempaxes" data-icon="axis" title="every detected bore and shaft as a line (Temporary Axes)">Temporary Axes</button>
@@ -68,11 +69,12 @@
 
 <!-- the resource bar: navigators -->
 <div class="nv-bar" id="navbar">
+  <button data-nav="dialog" id="dlgtab" class="dlgtab" hidden title="the open command"></button>
   <button data-nav="assembly" class="on" title="Assembly navigator: the parts, each with its bores and shafts (the axes found in it)">▤ Assembly <span class="vw-count" id="naxes" title="axes found">0 ⌀</span></button>
   <button data-nav="robot" title="Robot navigator: links and joints, in their chain">⚙ Robot</button>
 </div>
 
-<!-- the active command's dialog (PropertyManager): shown above the navigator -->
+<!-- the active command's dialog (PropertyManager): a tab of its own beside the navigators -->
 <div id="dialog" class="dl" hidden></div>
 
 <!-- the selection bar: what the navigator lists and Show All shows; the axes listed under their parts -->
@@ -116,6 +118,9 @@
   <button data-hud="hide" title="hide the selection (H)">◌</button><button data-hud="showall" title="show all (Shift + H)">●</button>
   <button data-hud="isolate" id="isobtn" title="isolate the selection: only it shown (I); again: exit isolation">◉ Isolate</button>
   <label class="hud-chk" title="transparency of the parts not selected"><input type="checkbox" id="see"> ◫</label>
+  <span class="hud-sep"></span>
+  <button data-hud="axes" id="hudaxes" title="the detected axes (bores, shafts): shown while exploring the assembly or editing a link or joint; on: everywhere">⌀ Axes</button>
+  <button data-hud="frames" id="hudframes" title="the links' origin frames (x red, y green, z blue): all, the open link's, none">⊥ Frames</button>
   <span class="hud-sep"></span>
   <button data-hud="explode" id="exbtn" title="the exploded view (E)">✣</button>
 </div>
