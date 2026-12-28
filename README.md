@@ -85,7 +85,9 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
   and writes the project into robot-studio's examples workspace (`$STUDIO_EXAMPLES`, by default
   `robot_studio-commands/examples`): `<name>/project.yaml` (the robot, the STEP as its CAD model), `robot/` (URDF, coloured meshes,
   robotnode config), `cad_robot.json`; open it with `worldstudio/run.sh studio examples/<name>`. It writes only a new folder or one
-  it wrote before (marked `.model-crafter`).
+  it wrote before (marked `.model-crafter`; a README or other files of yours in it are left). Where: both dialogs (Create URDF: *also write
+  it as a studio project*) pick the **workspace** (the studios beside this repository, or any folder typed) and the **project** in it (one
+  model-crafter wrote, or a new name). Without the page: `build ... --studio NAME --workspace DIR`.
 - **Simulation options** (Create URDF and Export to Studio): the **simulator** (runner.kind: none, MuJoCo, Steel, Isaac Sim), the
   **drives** (robot/<name>_actuator.yaml: the simulator's position drive, `implicit`; an explicit PD on a DC motor's torque-speed
   line, `pd_dc_motor`; an MIT-mode drive, `mit`: q*, dq*, kp, kd and a feed-forward torque each cycle, quantised on the MIT frame,

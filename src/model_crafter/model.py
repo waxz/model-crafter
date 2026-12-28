@@ -89,7 +89,7 @@ BUILD_KEYS = {   # the URDF builder's options, kept in the robot's file (robot.j
 
 
 def clean_build(b) -> dict:
-    """{engine, detail, collision, runner, actuator, control, colors, chord, studio}: only known keys and values."""
+    """{engine, detail, collision, runner, actuator, control, colors, chord, studio, workspace}: only known keys and values."""
     b = b if isinstance(b, dict) else {}
     out = {k: b[k] for k, ok in BUILD_KEYS.items() if b.get(k) in ok}
     if isinstance(b.get("colors"), bool):
@@ -101,6 +101,8 @@ def clean_build(b) -> dict:
         pass
     if isinstance(b.get("studio"), str) and b["studio"].strip():
         out["studio"] = b["studio"].strip()[:120]
+    if isinstance(b.get("workspace"), str) and b["workspace"].strip():   # (the studio workspace, when not the default)
+        out["workspace"] = b["workspace"].strip()[:500]
     return out
 
 

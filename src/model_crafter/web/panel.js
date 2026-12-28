@@ -1265,14 +1265,16 @@ function urdfBody() {
       h("div", { class: "vw-hint" }, "URDF: ", h("code", {}, r.urdf)), h("div", { class: "vw-hint" }, "robot-studio: ", h("code", {}, `python -m worldstudio ${r.project.replace(/\/project\.yaml$/, "")}`)),
       r.colors && r.colors.length ? h("div", { class: "vw-hint" }, "colours: ", ...r.colors.map((c) => h("span", { class: "sw", style: `background:${c}`, title: c })), ` ${r.colors.length}`) : null,
       simplifyResult(r),
-      r.studio ? h("div", { class: "mc-ok" }, `Written to the studio: ${r.studio.path}`, h("div", { class: "vw-hint" }, "open it: ", h("code", {}, r.studio.open))) : null);
+      studioResult(r));
   }
   if (j && j.state === "done" && S.lastJobShown !== j) { S.lastJobShown = j; S.dtab = S.dtab || {}; S.dtab.urdf = "result"; }   // (a finished build: its result shown)
   return [
-    row(h("button", { class: "vw-btn primary", id: "createurdf", disabled: j && j.state === "running", onclick: async () => {
+    row(h("button", { class: "vw-btn primary", id: "createurdf", disabled: (j && j.state === "running") || (S.toStudio && !studioCheck().ok), onclick: async () => {
       S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
-      try { await api("/api/export", { ...o, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
-    } }, "Create and validate")),
+      try { await api("/api/export", { ...o, studio: S.toStudio ? S.studioFolder : null, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
+    } }, S.toStudio ? "Create, validate and write the project" : "Create and validate")),
+    row(h("label", { class: "vw-switch", title: "the URDF, its config and the STEP as a project robot-studio opens" }, h("input", { type: "checkbox", id: "tostudio", checked: !!S.toStudio, onchange: (e) => { S.toStudio = e.target.checked; renderDialog(); } }), " also write it as a studio project")),
+    S.toStudio ? studioWhere() : null,
     h("div", { class: "vw-hint" }, `${ENGINE_NAME[o.engine] || o.engine} · ${o.detail} visuals · ${o.runner === "none" ? "no simulator" : o.runner}${S.spec.reference ? " · against the reference" : ""} · kept in robot.json`),
     row(h("button", { class: "vw-btn small", onclick: () => openDialog("config") }, "Builder config…"),
       h("span", { class: "vw-hint" }, S.configs && S.configs.current ? `from ${S.configs.current.path.split("/").pop()}` : "a robot saved before for this STEP")),
@@ -1338,26 +1340,46 @@ function colourSummary() {
   const bound = Object.keys((S.spec && S.spec.colors) || {}).length, nf = Object.values(c.faces || {}).reduce((a, n) => a + n, 0);
   return `Colours: ${Object.keys(c.parts || {}).length} parts coloured by the STEP${nf ? `, ${nf} faces of their own colour` : ""}${bound ? `, ${bound} parts bound by you` : ""}; the rest their link's colour or grey. The own engine writes them; SolidCraft's export keeps its own.`;
 }
-function studioBody() {
-  const o = buildOpts();
+// where a studio project is written: the workspace (a folder of projects) and the project's folder in it, both to pick or to type
+const NEWF = "\u0000new";
+function studioCheck() {   // (asked once a place: whether it may be written, the workspaces and the projects there)
+  const o = buildOpts(), chk = S.studioChk;
   if (S.studioFolder == null) S.studioFolder = o.studio || `${(S.spec && S.spec.name) || "robot"}_crafted`;
-  const chk = S.studioChk, j = S.job, r = j && j.state === "done" ? j.result : null;
-  if (!chk || chk.folder !== S.studioFolder) {   // (checked once a name: where it would go, and whether it may)
-    const f = S.studioFolder; S.studioChk = { folder: f, pending: true };
-    vw.api("/api/studio_check", { folder: f }).then((r) => { if (S.studioFolder === f) { S.studioChk = { ...r, folder: f }; if (S.dlg && S.dlg.kind === "studio") renderDialog(); } }).catch(() => {});
+  const f = S.studioFolder, w = o.workspace || "";
+  if (!chk || chk.folder !== f || chk.asked !== w) {
+    S.studioChk = { ...(chk || {}), folder: f, asked: w, pending: true, ok: false };
+    vw.api("/api/studio_check", { folder: f, workspace: w }).then((r) => { if (S.studioFolder === f && (o.workspace || "") === w) { S.studioChk = { ...r, folder: f, asked: w }; if (S.dlg && (S.dlg.kind === "studio" || S.dlg.kind === "urdf")) renderDialog(); } }).catch(() => {});
   }
+  return S.studioChk;
+}
+function studioWhere() {
+  const o = buildOpts(), chk = studioCheck(), all = chk.workspaces || [], ours = (chk.projects || []).filter((p) => p.ours).map((p) => p.name);
+  const setW = (w) => { S.typeWs = false; o.workspace = w === all[0] ? "" : w; renderDialog(); }, setF = (f) => { S.studioFolder = f; o.studio = f; renderDialog(); };
+  const cur = o.workspace || all[0] || "", known = all.includes(cur), taken = ours.includes(S.studioFolder);
+  return grp("Studio project",
+    row(h("label", { class: "k" }, "workspace"), h("select", { id: "stws", style: "flex: 1; min-width: 0", title: cur, onchange: (e) => { if (e.target.value === NEWF) { S.typeWs = true; renderDialog(); } else setW(e.target.value); } },
+      ...all.map((w) => h("option", { value: w, selected: w === cur && !S.typeWs }, w)), h("option", { value: NEWF, selected: !!S.typeWs || !known }, "another folder…"))),
+    S.typeWs || !known ? row(h("label", { class: "k" }, "path"), h("input", { type: "text", id: "stwspath", value: known ? "" : cur, placeholder: "/path/to/a studio's examples", style: "flex: 1", onchange: (e) => { const w = e.target.value.trim(); if (w) setW(w); } })) : null,
+    row(h("label", { class: "k" }, "project"), h("select", { id: "stproj", title: "a project model-crafter wrote before (written again), or a new one", onchange: (e) => setF(e.target.value === NEWF ? `${(S.spec && S.spec.name) || "robot"}_crafted` : e.target.value) },
+      h("option", { value: NEWF, selected: !taken }, "new:"), ...ours.map((n) => h("option", { value: n, selected: n === S.studioFolder }, n))),
+      h("input", { type: "text", id: "stname", value: S.studioFolder, style: "flex: 1; min-width: 0", title: "the project's folder in the workspace", onchange: (e) => setF(e.target.value.trim()) })),
+    chk.pending ? h("div", { class: "vw-hint" }, "checking…") : h("div", { class: chk.ok ? "vw-hint" : "mc-bad" }, chk.ok ? `${chk.path}${chk.exists ? " (written by model-crafter before: its robot is replaced)" : " (new)"}` : chk.why));
+}
+function studioResult(r) {
+  return r.studio ? h("div", { class: "mc-ok" }, `Written to the studio: ${r.studio.path}${r.studio.replaced ? " (replaced)" : ""}`, h("div", { class: "vw-hint" }, "open it: ", h("code", {}, r.studio.open))) : null;
+}
+function studioBody() {
+  const o = buildOpts(), chk = studioCheck(), j = S.job, r = j && j.state === "done" ? j.result : null;
   if (r && S.lastStudioShown !== j) { S.lastStudioShown = j; S.dtab = S.dtab || {}; S.dtab.studio = "result"; }
   return [
-    row(h("button", { class: "vw-btn primary", disabled: !(chk && chk.ok) || (j && j.state === "running"), onclick: async () => {
+    row(h("button", { class: "vw-btn primary", disabled: !chk.ok || (j && j.state === "running"), onclick: async () => {
       S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
       try { await api("/api/export", { ...o, studio: S.studioFolder, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
     } }, "Create the URDF and write the project")),
     j && j.state === "running" ? h("div", { class: "vw-hint" }, `${fmt(j.elapsed || 0, 0)} s · ${j.log || "working…"}`) : null,
     j && j.state === "failed" ? failedJob(j) : null,
     ...dtabs("studio", [
-      ["where", "Where", () => [grp("Where", row(h("label", { class: "k" }, "examples /"), h("input", { type: "text", value: S.studioFolder, style: "flex: 1", onchange: (e) => { S.studioFolder = e.target.value.trim(); o.studio = S.studioFolder; S.studioChk = null; renderDialog(); } })),
-      chk && !chk.pending ? h("div", { class: chk.ok ? "vw-hint" : "mc-bad" }, chk.ok ? `${chk.path}${chk.exists ? " (written by model-crafter before: replaced)" : " (new)"}` : chk.why) : h("div", { class: "vw-hint" }, "checking…"),
-      h("div", { class: "vw-hint" }, chk && chk.workspace ? `robot-studio's examples workspace: ${chk.workspace}` : "")), grp("What is written", h("ul", { class: "dl-steps" }, h("li", {}, "project.yaml: the robot, and the STEP as its CAD model"), h("li", {}, "robot/: the URDF, its meshes (coloured), the robotnode config"),
+      ["where", "Where", () => [studioWhere(), grp("What is written", h("ul", { class: "dl-steps" }, h("li", {}, "project.yaml: the robot, and the STEP as its CAD model"), h("li", {}, "robot/: the URDF, its meshes (coloured), the robotnode config"),
       h("li", {}, "cad_robot.json: the links, joints and masses (model-crafter's)")), h("div", { class: "vw-hint" }, "A folder model-crafter did not write is never touched."))]],
       ["build", "Engine · simplify", () => [grp("Options", row(h("label", { class: "k" }, "engine"), h("select", { onchange: (e) => { o.engine = e.target.value; } }, ...[["auto", "auto (own)"], ["own", "own (exact solids, seconds)"], ["solidcraft", "SolidCraft (exact solids, a minute)"]].map(([v, t]) => h("option", { value: v, selected: o.engine === v }, t)))),
       row(h("label", { class: "vw-switch" }, h("input", { type: "checkbox", checked: o.colors !== false, onchange: (e) => { o.colors = e.target.checked; } }), " colours in the URDF"))), simplifyOptions(o, false)]],
@@ -1661,7 +1683,7 @@ document.addEventListener("DOMContentLoaded", () => {
     S.pickSay = inf.kind === "cylinder" ? `picked: a bore or shaft Ø ${fmt(inf.radius_mm * 2)} mm, ${inf.faces} face${inf.faces > 1 ? "s" : ""}` : inf.kind === "plane" ? `picked: a flat flange (${inf.faces} face${inf.faces > 1 ? "s" : ""})` : "no bore, shaft or flange in these faces: click others";
     cue(S.pickSay); renderRobotNav(); if (S.dlg) renderDialog();
   });
-  vw.on("job", (d) => { S.job = d; if (d.state === "done") S.jobSig = S.exportSig || specSig(); renderFlow(); if (S.dlg && (S.dlg.kind === "urdf" || S.dlg.kind === "studio")) renderDialog(); if (d.state !== "running") cue(d.state === "done" ? (d.result.validation.ok ? "The URDF passed every check: the robot folder is written." : "Some checks failed: see Create URDF.") : `Export failed: ${d.error}`); });
+  vw.on("job", (d) => { S.job = d; if (d.state === "done") { S.jobSig = S.exportSig || specSig(); if (d.result.studio) S.studioChk = null; } renderFlow(); if (S.dlg && (S.dlg.kind === "urdf" || S.dlg.kind === "studio")) renderDialog(); if (d.state !== "running") cue(d.state === "done" ? (d.result.validation.ok ? "The URDF passed every check: the robot folder is written." : "Some checks failed: see Create URDF.") : `Export failed: ${d.error}`); });
   document.addEventListener("keydown", (e) => {
     const t = e.target; if (t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) || e.altKey || !S.loaded) return;
     const k = e.key.toLowerCase();

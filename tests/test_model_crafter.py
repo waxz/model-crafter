@@ -262,6 +262,41 @@ def test_studio_folder_guard(tmp_path, monkeypatch):
     assert not ex.studio_folder_state("../x/..")["ok"] or ex.studio_folder_state("../x/..")["path"].startswith(str(tmp_path))
 
 
+def test_studio_workspace_and_what_is_kept(tmp_path, monkeypatch):
+    """The workspace can be another folder than the default; writing a project again replaces its robot and leaves other files."""
+    import json
+    from types import SimpleNamespace
+
+    from model_crafter import export as ex
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    (a / "theirs").mkdir(parents=True)
+    (a / "theirs/project.yaml").write_text("")
+    b.mkdir()
+    monkeypatch.setenv("STUDIO_EXAMPLES", str(a))
+    assert ex.studio_workspaces()[0] == a.resolve() and ex.studio_projects(a) == [{"name": "theirs", "ours": False}]
+    assert ex.studio_folder_state("theirs", str(b))["path"] == str(b.resolve() / "theirs")
+    assert "no such folder" in ex.studio_folder_state("x", str(tmp_path / "none"))["why"]
+    assert "no such folder" in ex.studio_folder_state("x", "b")["why"]   # (a relative path: from where?)
+    robot = tmp_path / "robot"
+    robot.mkdir()
+    (robot / "old.urdf").write_text("1")
+    m = SimpleNamespace(step=tmp_path / "a.step", spec_file=tmp_path / "none.json")
+    r = ex.studio_export(m, robot, "arm", "arm", workspace=str(b))
+    assert not r["replaced"] and (b / "arm/robot/old.urdf").is_file() and not (a / "arm").exists()
+    (b / "arm/README.md").write_text("mine")
+    (robot / "old.urdf").rename(robot / "new.urdf")
+    assert ex.studio_export(m, robot, "arm", "arm", workspace=str(b))["replaced"]
+    assert (b / "arm/README.md").read_text() == "mine" and [f.name for f in (b / "arm/robot").iterdir()] == ["new.urdf"]
+    assert ex.studio_projects(b) == [{"name": "arm", "ours": True}]
+    # the STEP by a relative path when it is in the studio's folder, and only its name with the robot's definition
+    m.step, m.spec_file = tmp_path / "cad/a.step", tmp_path / "robot.json"
+    m.spec_file.write_text(json.dumps({"source": {"file": str(m.step), "stamp": "x"}}))
+    ex.studio_export(m, robot, "arm", "arm", workspace=str(b))
+    assert "  file: ../../cad/a.step\n" in (b / "arm/project.yaml").read_text()
+    assert json.loads((b / "arm/cad_robot.json").read_text())["source"] == {"file": "a.step", "stamp": "x"}
+
+
 def test_drive_gains_and_configs(tmp_path):
     """The studio config's drives: implicit gains as before; an explicit drive's capped by the joint's inertia (robotnode's rule:
     kd dt / J <= 0.5, 0.2 with the MIT drive's delay; kp <= kd^2 / 4J); an MIT drive's in its frame; Isaac Sim refuses MIT."""

@@ -387,9 +387,34 @@ def studio_examples() -> Path | None:
     return None
 
 
-def studio_folder_state(folder: str) -> dict:
-    """Where a studio export would go and whether it may: {path, exists, ours, ok, why}."""
-    ws = studio_examples()
+def studio_workspaces() -> list[Path]:
+    """The studio workspaces on this machine, the default first: studio_examples(), and the examples of a studio beside this repository."""
+    dev = Path(__file__).resolve().parents[3]
+    out = []
+    for d in (studio_examples(), dev / "robot_studio-commands/examples", dev / "world-studio/examples", dev / "robot-studio/examples"):
+        if d and d.is_dir() and d.resolve() not in out:
+            out.append(d.resolve())
+    return out
+
+
+def studio_workspace(path: str | None) -> Path | None:
+    """The workspace of a path as typed (~ and variables allowed), the default one when none is given; None when it is not there."""
+    if not (path or "").strip():
+        return studio_examples()
+    d = Path(os.path.expandvars(path.strip())).expanduser()
+    return d.resolve() if d.is_absolute() and d.is_dir() else None
+
+
+def studio_projects(ws: Path) -> list[dict]:
+    """The projects in a workspace: [{name, ours: written by model-crafter (may be written again)}]."""
+    return [{"name": f.parent.name, "ours": (f.parent / STUDIO_MARK).is_file()} for f in sorted(ws.glob("*/project.yaml"))]
+
+
+def studio_folder_state(folder: str, workspace: str | None = None) -> dict:
+    """Where a studio export would go and whether it may: {path, exists, ours, ok, why}. workspace: a folder of projects, else the default."""
+    ws = studio_workspace(workspace)
+    if ws is None and (workspace or "").strip():
+        return {"ok": False, "why": f"no such folder: {workspace.strip()} (a full path, or one from ~)"}
     name = re.sub(r"[^\w.-]", "_", (folder or "").strip()).strip("._")
     if ws is None:
         return {"ok": False, "why": "robot-studio's examples folder not found (set STUDIO_EXAMPLES)"}
@@ -403,24 +428,44 @@ def studio_folder_state(folder: str) -> dict:
     return {"ok": True, "path": str(d), "exists": d.exists(), "ours": ours, "workspace": str(ws)}
 
 
-def studio_export(model, robot_dir: Path, name: str, folder: str, runner: str = "none") -> dict:
+def _step_text(step: Path, project: Path | None = None) -> str:
+    """The STEP's path as a project file has it: relative to the project when both are in one studio, else from ~ when it is there."""
+    step = Path(step).resolve()
+    if project is not None and project.parent.parent in step.parents:
+        return Path(os.path.relpath(step, project)).as_posix()
+    for home in (Path.home(), Path.home().resolve()):
+        if home in step.parents:
+            return f"~/{step.relative_to(home).as_posix()}"
+    return str(step)
+
+
+def _copy_spec(src: Path, dst: Path) -> None:
+    """robot.json as it goes with the robot: the STEP by its name (the parts are known by their own name, volume and place)."""
+    s = json.loads(src.read_text(encoding="utf-8"))
+    if isinstance(s.get("source"), dict) and s["source"].get("file"):
+        s["source"]["file"] = Path(s["source"]["file"]).name
+    dst.write_text(json.dumps(s, indent=1), encoding="utf-8")
+
+
+def studio_export(model, robot_dir: Path, name: str, folder: str, runner: str = "none", workspace: str | None = None) -> dict:
     """The robot folder (URDF, meshes, robotnode config) and a project.yaml as a project of robot-studio's examples workspace:
-    <examples>/<folder>/{project.yaml, robot/, cad_robot.json, .model-crafter}. A folder model-crafter did not write is never touched."""
-    st = studio_folder_state(folder)
+    <workspace>/<folder>/{project.yaml, robot/, cad_robot.json, .model-crafter}. A folder model-crafter did not write is never touched;
+    in its own, those four are replaced and anything else (a README, notes) is left."""
+    st = studio_folder_state(folder, workspace)
     if not st["ok"]:
         raise ValueError(st["why"])
     d = Path(st["path"])
-    if d.exists():
-        shutil.rmtree(d)
-    d.mkdir(parents=True)
+    if (d / "robot").exists():
+        shutil.rmtree(d / "robot")
+    d.mkdir(parents=True, exist_ok=True)
     shutil.copytree(robot_dir, d / "robot")
     if model.spec_file.is_file():
-        shutil.copy2(model.spec_file, d / "cad_robot.json")
-    step = str(model.step).replace(str(Path.home()), "~", 1)
+        _copy_spec(model.spec_file, d / "cad_robot.json")
+    step = _step_text(model.step, d)
     (d / "project.yaml").write_text(f"""# {name}: made from its STEP by model-crafter. cad_robot.json (cad.spec) is everything it was made from: the links, joints,
 # masses, frames, the reference URDF and the builder's options (engine, detail, collision, simulator, drives); robot/: the URDF and its
 # robotnode config. Made again, the same way, without the page:
-#   python -m model_crafter build {str(model.step).replace(str(Path.home()), "~", 1)} --spec cad_robot.json --out <a folder>
+#   python -m model_crafter build {step} --spec cad_robot.json --out <a folder>
 # Written again by model-crafter's Export to Studio: edit the robot there, not here.
 # runner.kind in robot/{name}.yaml: none (no simulator) | mujoco | steel | isaac.
 project:
@@ -435,14 +480,15 @@ cad:                        # its CAD model, and the robot made from it (spec: m
 robots:                     # robotnode configs, relative to this file
   - robot/{name}.yaml
 """)
-    (d / STUDIO_MARK).write_text(json.dumps({"step": str(model.step), "written": time.strftime("%Y-%m-%d %H:%M:%S"), "robot": name}))
-    rel = os.path.relpath(d, Path(st["workspace"]).parent)
+    (d / STUDIO_MARK).write_text(json.dumps({"step": step, "written": time.strftime("%Y-%m-%d %H:%M:%S"), "robot": name}))
+    top = Path(st["workspace"]).parent   # (a studio's own workspace: opened from its folder; another: by its full path)
+    rel = os.path.relpath(d, top) if (top / "worldstudio/run.sh").is_file() else str(d)
     return {"path": str(d), "project": str(d / "project.yaml"), "open": f"worldstudio/run.sh studio {rel}", "replaced": st["exists"]}
 
 
 def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1, collision: str = "parts", log=print, colors: bool = True,
            studio: str | None = None, actuator: str = "position", control: str = "position", detail: str = "normal",
-           reference: str | None = None) -> dict:
+           reference: str | None = None, workspace: str | None = None) -> dict:
     from model_crafter import solidcraft
 
     spec = model.spec
@@ -498,10 +544,10 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
     inst = install(model.out, Path(built["urdf"]), _name(spec["name"]), runner, actuator, control, tip=tip, spec=spec)
     root = ET.parse(inst["urdf"]).getroot()
     if model.spec_file.is_file():   # (everything it was made from, with the robot: python -m model_crafter build ... --spec it)
-        shutil.copy2(model.spec_file, Path(inst["urdf"]).parent / f"{_name(spec['name'])}.model-crafter.json")
+        _copy_spec(model.spec_file, Path(inst["urdf"]).parent / f"{_name(spec['name'])}.model-crafter.json")
     if studio:
         log("writing the studio project")
-        inst["studio"] = studio_export(model, Path(inst["urdf"]).parent, _name(spec["name"]), studio, runner)
+        inst["studio"] = studio_export(model, Path(inst["urdf"]).parent, _name(spec["name"]), studio, runner, workspace)
     inst["colors"] = built.get("colors")
     return {"engine": eng, "seconds": round(time.time() - t0, 1), "validation": val, "warnings": built.get("warnings", []),
             "urdf_links": len(root.findall("link")), "urdf_joints": len(root.findall("joint")),

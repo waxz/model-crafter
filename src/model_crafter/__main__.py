@@ -19,7 +19,8 @@ def build(argv) -> int:
     ap.add_argument("--spec", help="robot.json (default: the output folder's, else the builder config found for the STEP; or a robot folder's <name>.model-crafter.json, or robot-studio's cad_robot.json)")
     ap.add_argument("--reference", help="make it the robot of this URDF (the vendor's): its links, joints, frames, limits and inertias, the STEP's parts its shapes")
     ap.add_argument("--out", required=True, help="the output folder (its cache is made once)")
-    ap.add_argument("--studio", help="also write it into robot-studio's examples, in this folder")
+    ap.add_argument("--studio", help="also write it as a project of a robot-studio workspace, in this folder")
+    ap.add_argument("--workspace", help="that workspace, a folder of projects (default: $STUDIO_EXAMPLES, robot-studio's examples)")
     a = ap.parse_args(argv)
     import json
     import shutil
@@ -44,7 +45,7 @@ def build(argv) -> int:
     print(f"building with {json.dumps(b)}" + (f", against {m.spec['reference']}" if m.spec.get("reference") else ""), flush=True)
     m.exact_mass(log=print)
     r = export(m, b.get("engine", "auto"), b.get("runner", "none"), float(b.get("chord", 0.1)), b.get("collision", "parts"), log=print,
-               colors=b.get("colors", True), studio=a.studio or None, actuator=b.get("actuator", "position"), control=b.get("control", "position"),
+               colors=b.get("colors", True), studio=a.studio or None, workspace=a.workspace or None, actuator=b.get("actuator", "position"), control=b.get("control", "position"),
                detail=b.get("detail", "normal"), reference=m.spec.get("reference"))
     for c in r.get("corrected") or []:
         print(f"  {c['link']}: {c['parts_kg']:.4f} kg of parts {c['correction_kg']:+.4f} kg correction = {c['total_kg']:.4f} kg")

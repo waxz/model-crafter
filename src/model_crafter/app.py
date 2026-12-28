@@ -782,10 +782,13 @@ class Crafter:
 
         @ui.post("/api/studio_check")
         def studio_check(b):
-            """{folder}: where Export to Studio would write, and whether it may."""
-            st = ex.studio_folder_state(str(b.get("folder") or ""))
-            ws = ex.studio_examples()
+            """{folder, workspace (default: $STUDIO_EXAMPLES)}: where a studio export would write, and whether it may; the workspaces on
+            this machine and the projects in the chosen one, to pick from."""
+            st = ex.studio_folder_state(str(b.get("folder") or ""), str(b.get("workspace") or ""))
+            ws = ex.studio_workspace(str(b.get("workspace") or ""))
             st["workspace"] = str(ws) if ws else None
+            st["workspaces"] = [str(w) for w in ex.studio_workspaces()]
+            st["projects"] = ex.studio_projects(ws) if ws else []
             return st
 
         @ui.post("/api/sim")
@@ -1132,7 +1135,7 @@ class Crafter:
             except ValueError as e:
                 raise E(str(e)) from None
             if b.get("studio"):
-                stt = ex.studio_folder_state(str(b["studio"]))
+                stt = ex.studio_folder_state(str(b["studio"]), str(b.get("workspace") or ""))
                 if not stt["ok"]:
                     raise E(stt["why"])
             self.job = {"state": "running", "t0": time.time(), "log": []}
@@ -1141,7 +1144,7 @@ class Crafter:
             def run():
                 try:
                     r = ex.export(self.model, b.get("engine") or "auto", b.get("runner") or "none", float(b.get("chord") or 0.1), b.get("collision") or "parts",
-                                  colors=b.get("colors", True) is not False, studio=(b.get("studio") or None),
+                                  colors=b.get("colors", True) is not False, studio=(b.get("studio") or None), workspace=(b.get("workspace") or None),
                                   actuator=b.get("actuator") or "position", control=b.get("control") or "position",
                                   detail=b.get("detail") or "normal", reference=(b.get("reference") or "").strip() or None,
                                   log=lambda s: (self.job["log"].append(s), self.ui.publish("job", {"state": "running", "log": s, "elapsed": time.time() - self.job["t0"]})))
