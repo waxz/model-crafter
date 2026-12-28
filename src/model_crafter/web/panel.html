@@ -22,6 +22,9 @@
   </div>
   <div class="rb-row" data-row="robot" hidden>
     <div class="rb-grp"><div class="rb-cmds">
+      <button class="rb-big" data-cmd="config" data-icon="open" title="a robot saved before for this STEP (robot.json): its links, joints, frames, masses, reference and builder options">Builder Config</button>
+    </div><div class="rb-gl">Saved</div></div>
+    <div class="rb-grp"><div class="rb-cmds">
       <button class="rb-big" data-cmd="fromsubs" data-icon="links" title="one link a sub-assembly: base first, then numbered ones in order, each on the one before">Links from Sub-assemblies</button>
       <button class="rb-big" data-cmd="autojoints" data-icon="joint" title="each joint on the detected axis through its link's and its parent's parts">Joints from Axes</button>
     </div><div class="rb-gl">Make</div></div>
@@ -58,6 +61,7 @@
   </div>
   <div class="rb-row" data-row="export" hidden>
     <div class="rb-grp"><div class="rb-cmds">
+      <button class="rb-big" data-cmd="config" data-icon="edit" title="load a robot saved before for this STEP: what the URDF is made from, and the builder's options">Builder Config</button>
       <button class="rb-big" data-cmd="urdf" data-icon="urdf" title="create and validate the URDF; write the robot folder">Create URDF</button>
       <button class="rb-big" data-cmd="studio" data-icon="open" title="create the URDF and write it, its config and a project into robot-studio's examples">Export to Studio</button>
     </div><div class="rb-gl">Robot</div></div>

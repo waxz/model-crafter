@@ -501,3 +501,162 @@ def test_motor_library_and_urdf_agreement(tmp_path, monkeypatch):
     assert r["agree"] and all(x["origin_apart_mm"] == 0 and x["inertia_diff_pct"] == 0 for x in r["rows"]) and r["rows"][1]["length_mm"] == [200.0, 200.0]
     r2 = agreement(urdf(tmp_path / "b.urdf", "0 -1 0", 0.8), a)
     assert not r2["agree"] and r2["rows"][1]["sense"] == "opposite" and r2["rows"][1]["mass"] == [0.8, 0.5]
+
+
+def _toy(tmp_path):
+    """A two-finger toy: a reference URDF with its meshes, and the same robot as a STEP's parts, drawn turned 180 degrees and shifted."""
+    import numpy as np
+    import trimesh
+
+    B = trimesh.creation.box
+    at = lambda m, *t: (m.apply_translation(t), m)[1]   # noqa: E731
+    # in the reference's world at q = 0: base, arm (joint 0.1 up), palm (fixed), two fingers
+    world = {"base": [at(B([0.2, 0.1, 0.1]), 0.02, 0, 0.05)], "arm": [at(B([0.3, 0.04, 0.05]), 0.2, 0, 0.13), at(B([0.05, 0.07, 0.02]), 0.3, 0.01, 0.17)],
+             "palm": [at(B([0.03, 0.12, 0.05]), 0.37, 0, 0.13)], "left": [at(B([0.06, 0.02, 0.03]), 0.42, 0.02, 0.13)], "right": [at(B([0.06, 0.02, 0.04]), 0.42, -0.02, 0.13)]}
+    origin = {"base": [0, 0, 0], "arm": [0, 0, 0.1], "palm": [0.35, 0, 0.13], "left": [0.35, 0, 0.13], "right": [0.35, 0, 0.13]}
+    (tmp_path / "m").mkdir()
+    ine = '<inertial><origin xyz="0.01 0.002 0.003"/><mass value="{}"/><inertia ixx="1e-3" ixy="1e-5" ixz="0" iyy="2e-3" iyz="2e-5" izz="1.5e-3"/></inertial>'
+    body = ""
+    for k, (n, ms) in enumerate(world.items()):
+        m = trimesh.util.concatenate([x.copy() for x in ms])
+        m.apply_translation(-np.asarray(origin[n], float))
+        m.export(tmp_path / "m" / f"{n}.stl")
+        body += (f'<link name="{n}">{ine.format(0.5 + k)}<visual><geometry><mesh filename="m/{n}.stl"/></geometry><material name="c{k}"><color rgba="0 {k * 0.2} 1 1"/></material></visual></link>\n')
+    ref = tmp_path / "toy.urdf"
+    ref.write_text(f"""<robot name="toy">{body}
+<joint name="shoulder" type="revolute"><parent link="base"/><child link="arm"/><origin xyz="0 0 0.1"/><axis xyz="0 0 1"/><limit lower="-2.8" upper="1.5" effort="27" velocity="50"/></joint>
+<joint name="wrist" type="fixed"><parent link="arm"/><child link="palm"/><origin xyz="0.35 0 0.03"/></joint>
+<joint name="fl" type="prismatic"><parent link="palm"/><child link="left"/><axis xyz="0 1 0"/><limit lower="0" upper="0.05" effort="8" velocity="0.08"/></joint>
+<joint name="fr" type="prismatic"><parent link="palm"/><child link="right"/><axis xyz="0 1 0"/><limit lower="-0.05" upper="0" effort="8" velocity="0.08"/><mimic joint="fl" multiplier="-1" offset="0"/></joint></robot>""")
+    z, parts, truth = {}, [], {}
+    for n, ms in world.items():
+        for m in ms:
+            i, v = len(parts), np.asarray(m.vertices) * [-1, -1, 1] + [0.004, 0.0, 0.003]
+            z[f"v{i}"], z[f"f{i}"] = v, np.asarray(m.faces)
+            mm = v * 1e3
+            parts.append({"id": i, "name": f"p{i}", "group": "toy", "kind": "part", "vol_cm3": float(m.volume) * 1e6, "bbox_mm": [*mm.min(0).tolist(), *mm.max(0).tolist()]})
+            truth[i] = n
+    return ref, z, parts, truth
+
+
+def test_the_references_robot_is_taken_over_and_exported_the_same(tmp_path):
+    """from_reference: each part in the link whose mesh it lies on (the STEP turned and shifted), and the URDF made from it has the
+    reference's links, joints (fixed, mimic), frames, limits and inertias by name; a changed one is told apart; another robot refused."""
+    import numpy as np
+    import pytest
+
+    from model_crafter.frames import reframe
+    from model_crafter.reference import from_reference, ref_path, same_robot
+    from model_crafter.review import agreement, compare_spec, make_agree
+    from model_crafter.urdf_builder import build
+
+    ref, z, parts, truth = _toy(tmp_path)
+
+    class Z(dict):
+        files = property(lambda s: list(s))
+
+    class M:
+        spec = {}
+
+        def meshes(self):
+            return Z(z)
+    M.parts = parts
+    spec, rep = from_reference(M(), ref, log=lambda s: None)
+    assert rep["yaw_deg"] == 180 and rep["fit_mm"] < 0.05 and not rep["left_out"]
+    assert {i: L["name"] for L in spec["links"] for i in L["parts"]} == truth
+    assert spec["tip"]["link"] == "palm" and spec["colors"]["1"] == "#0033ff"
+    r = build(spec, Z(z), parts, tmp_path / "out", {"aluminium 6061-T6": {"rho": 2700.0}}, collision="hull")
+    reframe(r["urdf"], spec, {L["name"]: L["name"] for L in spec["links"]})
+    s = same_robot(r["urdf"], ref)
+    assert s["same"] and s["links"] == [5, 5] and s["joints"] == [4, 4], s
+    assert agreement(r["urdf"], ref)["agree"]
+    lm = {L["name"]: (L["inertial"]["mass"], 0) for L in spec["links"]}
+    assert compare_spec(spec, lm, ref)["agree"]   # (the palm, fixed to the arm, counted with it)
+    # the builder's own weighing: told beside the inertials given, and written in their place when asked (build.inertia: parts)
+    from model_crafter.export import own_build
+
+    assert {w["link"]: w["mass_pct"] for w in r["weighed"]}["base"] == pytest.approx(100 * (0.2 * 0.1 * 0.1 * 2700 / 0.5 - 1), abs=0.1)
+    typed = {**spec, "links": [{**L, "mass_kg": L["inertial"]["mass"]} for L in spec["links"]], "build": {"inertia": "parts"}}
+    M.meshes = lambda self: Z(z)
+    own = same_robot(own_build(M(), typed, tmp_path / "own", "hull", False)["urdf"], tmp_path / "out" / "toy.urdf")
+    assert own["worst"]["mass_kg"] < 1e-6 and own["worst"]["com_mm"] > 1 and not own["same"]
+    # corrections: the parts weighed plus what they miss is the reference's link again, and a part made heavier adds its own weight
+    import json
+
+    from model_crafter.calibrate import calibrate, clean
+
+    live = json.loads(json.dumps(spec))
+    rows = calibrate(M(), live)
+    assert len(rows) == 5 and not any(L["inertial"] for L in live["links"]) and all(clean(L["correction"]) == L["correction"] for L in live["links"])
+    u = own_build(M(), live, tmp_path / "live", "hull", False)
+    reframe(u["urdf"], live, {L["name"]: L["name"] for L in live["links"]})
+    assert same_robot(u["urdf"], ref)["same"] and len(u["corrected"]) == 5
+    arm = next(L for L in live["links"] if L["name"] == "arm")
+    heavy = {**live, "part_mass": {str(arm["parts"][1]): {"kg": float(z[f"v{arm['parts'][1]}"].size and 0.05 * 0.07 * 0.02 * 2700 + 0.25)}}}
+    u = own_build(M(), heavy, tmp_path / "heavy", "hull", False)
+    reframe(u["urdf"], heavy, {L["name"]: L["name"] for L in heavy["links"]})
+    d = same_robot(u["urdf"], ref)
+    assert d["worst"]["mass_kg"] == pytest.approx(0.25, abs=1e-4) and all(x.startswith("arm:") for x in d["diffs"])
+    kept, done = make_agree(spec, lm, ref, ["inertias"])
+    assert [L["inertial"] for L in kept["links"]] == [L["inertial"] for L in spec["links"]] and "left as they are" in done[0]   # (not counted twice)
+    text = open(r["urdf"]).read()
+    for a, b in (('upper="1.5"', 'upper="1.4"'), ("<mimic", "<mimic2"), ('"palm"', '"hand"')):
+        assert a in text
+        (tmp_path / "bad.urdf").write_text(text.replace(a, b).replace("</mimic>", "</mimic2>"))
+        assert not same_robot(tmp_path / "bad.urdf", ref)["same"]
+    far = {k: (v * [1.0, 1.0, 1.6] if k[0] == "v" else v) for k, v in z.items()}   # (another robot)
+    M.meshes = lambda self: Z(far)
+    with pytest.raises(ValueError, match="does not lie"):
+        from_reference(M(), ref, log=lambda s: None)
+    assert ref_path("$NOWHERE_AT_ALL/x.urdf") is None and np.isfinite(rep["fit_mm"])
+
+
+def test_a_saved_builder_config_is_found_for_its_step_and_loaded(tmp_path, monkeypatch):
+    """configs: a robot saved for the same assembly is found by its parts (renumbered here), not for another; loading it keeps the robot
+    before; an output folder with no robot takes it by itself (Model.load's rule), one with a robot does not."""
+    import json
+
+    from model_crafter import configs
+    from model_crafter.model import Model
+
+    step = tmp_path / "arm.step"
+    step.write_text("x")
+    part = lambda i, n, x, v: {"id": i, "name": n, "group": "", "kind": "part", "vol_cm3": v, "bbox_mm": [x, 0, 0, x + 10, 10, 10]}   # noqa: E731
+    parts = [part(0, "base", 0, 1.0), part(1, "arm", 50, 2.0), part(2, "extra", 90, 3.0)]
+    monkeypatch.setattr(configs, "REPO", tmp_path)
+    monkeypatch.setenv("STUDIO_EXAMPLES", str(tmp_path / "none"))
+    (tmp_path / "configs").mkdir()
+    J = {"name": "elbow", "type": "revolute", "axis": [0, 1, 0], "origin_mm": [50, 0, 0], "lower": -90, "upper": 90, "effort": 5, "velocity": 2, "mimic": {"joint": "x", "multiplier": -1, "offset": 0}}
+    cfg = {"name": "saved", "links": [{"name": "b", "parts": [7]}, {"name": "a", "parts": [4], "parent": "b", "joint": J}], "source": {"file": "arm.step", "stamp": "else"},
+           "refs": {"7": parts[0], "4": parts[1]}, "build": {"engine": "own", "collision": "hull"}, "reference": "$X/r.urdf"}
+    f = tmp_path / "configs" / "arm.json"
+    f.write_text(json.dumps(cfg))
+    (tmp_path / "configs" / "junk.json").write_text("[1]")
+    m = Model(step, tmp_path / "out")
+    m.parts = parts
+    found = configs.find(m.step, parts)
+    assert [c["path"] for c in found] == [str(f)] and found[0]["kept"] == 2 and found[0]["joints"] == ["elbow"]
+    assert configs.find(m.step, [part(0, "other", 500, 9.0)]) == []
+    r = configs.load(m, f, log=lambda s: None)
+    assert [L["parts"] for L in m.spec["links"]] == [[0], [1]] and m.spec["links"][1]["joint"]["mimic"]["multiplier"] == -1
+    assert m.spec["build"] == {"engine": "own", "collision": "hull"} and m.spec["reference"] == "$X/r.urdf" and r["lost"] == [] and "before" not in r
+    assert "before" in configs.load(m, f, log=lambda s: None) and len(list((tmp_path / "out").glob("robot.before-*.json"))) == 1
+
+
+def test_the_rebots_config_is_whole():
+    """configs/rebot_b601_dm.json: Seeed's links, joints and limits, every part's identity with it, no path of this machine."""
+    import math
+    from pathlib import Path
+
+    from model_crafter import configs
+
+    f = Path(__file__).resolve().parents[1] / "configs" / "rebot_b601_dm.json"
+    s = configs.read(f)
+    by = {(L["joint"] or {}).get("name"): L for L in s["links"]}
+    assert len(s["links"]) == 10 and [n for n in by if n] == ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "end_joint", "finger_left", "finger_right"]
+    assert abs(math.radians(by["joint1"]["joint"]["lower"]) + 2.8) < 1e-9 and by["finger_right"]["joint"]["mimic"]["joint"] == "finger_left"
+    motors = {i: s["part_mass"][i]["kg"] for i, p in s["refs"].items() if p["name"].startswith("DM-J43")}
+    assert sorted(motors.values()) == [0.3] * 4 + [0.375] * 3   # (their datasheets')
+    assert all(L["correction"] and not L.get("inertial") and not L.get("mass_kg") for L in s["links"])
+    assert {str(i) for L in s["links"] for i in L["parts"]} == set(s["refs"]) and len(s["refs"]) == 326
+    assert "/home/" not in f.read_text(encoding="utf-8") and s["build"]["collision"] == "hull"

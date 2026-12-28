@@ -16,7 +16,8 @@ def build(argv) -> int:
     robot's file keeps (its "build": engine, detail, collision, simulator, drives, controller; its reference URDF compared)."""
     ap = argparse.ArgumentParser(prog="model-crafter build", description=build.__doc__.split("\n")[0])
     ap.add_argument("step")
-    ap.add_argument("--spec", required=True, help="robot.json (or a robot folder's <name>.model-crafter.json, or robot-studio's cad_robot.json)")
+    ap.add_argument("--spec", help="robot.json (default: the output folder's, else the builder config found for the STEP; or a robot folder's <name>.model-crafter.json, or robot-studio's cad_robot.json)")
+    ap.add_argument("--reference", help="make it the robot of this URDF (the vendor's): its links, joints, frames, limits and inertias, the STEP's parts its shapes")
     ap.add_argument("--out", required=True, help="the output folder (its cache is made once)")
     ap.add_argument("--studio", help="also write it into robot-studio's examples, in this folder")
     a = ap.parse_args(argv)
@@ -28,16 +29,31 @@ def build(argv) -> int:
 
     m = Model(Path(a.step).expanduser(), Path(a.out).expanduser())
     m.out.mkdir(parents=True, exist_ok=True)
-    if Path(a.spec).expanduser().resolve() != m.spec_file.resolve():
+    if a.spec and Path(a.spec).expanduser().resolve() != m.spec_file.resolve():
         shutil.copy2(Path(a.spec).expanduser(), m.spec_file)
     m.load(log=print)
+    if a.reference:
+        from model_crafter.reference import from_reference, need_ref
+
+        m.spec, _ = from_reference(m, need_ref(a.reference), log=print)
+        m.spec["reference"] = a.reference
+        m.save_spec()
+    elif not m.spec_file.is_file():
+        raise SystemExit("no builder config for this STEP: --spec robot.json, or --reference its URDF")
     b = m.spec.get("build") or {}
     print(f"building with {json.dumps(b)}" + (f", against {m.spec['reference']}" if m.spec.get("reference") else ""), flush=True)
     m.exact_mass(log=print)
     r = export(m, b.get("engine", "auto"), b.get("runner", "none"), float(b.get("chord", 0.1)), b.get("collision", "parts"), log=print,
                colors=b.get("colors", True), studio=a.studio or None, actuator=b.get("actuator", "position"), control=b.get("control", "position"),
                detail=b.get("detail", "normal"), reference=m.spec.get("reference"))
+    for c in r.get("corrected") or []:
+        print(f"  {c['link']}: {c['parts_kg']:.4f} kg of parts {c['correction_kg']:+.4f} kg correction = {c['total_kg']:.4f} kg")
+    for w in r.get("weighed") or []:
+        print(f"  {w['link']}: its parts weigh {w['mass_pct']:+.1f} % of the mass given, centre {w['com_mm']:.1f} mm off, inertia {', '.join(f'{x:+.0f}' for x in w['inertia_pct'])} %")
     v = r["validation"]
+    same = (r.get("compare") or {}).get("same")
+    if same:
+        print("the reference's robot: " + ("the same" if same["same"] else "not the same: " + "; ".join(same["diffs"][:8])) + f" (largest differences: {json.dumps(same['worst'])})")
     print(f"URDF {r['urdf']} · {r['mass_kg']} kg · checks {'passed' if v['ok'] else 'FAILED'}"
           + "".join(f"\n  {f['level']}: {f['title']}" for f in r.get("review") or [] if f["level"] != "info"))
     return 0 if v["ok"] else 1

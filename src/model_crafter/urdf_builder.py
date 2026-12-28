@@ -356,6 +356,8 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
     part, kg a part or None), model.part_mass_model): the parts' own materials, fills and masses; None: the link's material for all."""
     import trimesh
 
+    from model_crafter import calibrate
+
     order = check(spec)
     name = _name(spec.get("name") or "robot")
     mode = str(collision or spec.get("collision") or "parts")
@@ -372,6 +374,9 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
             old.unlink()
     robot = ET.Element("robot", name=name)
     origins, rows, warnings = {}, [], []
+    given: dict = {}   # {where from: the links whose inertial is given}
+    corrected: list = []   # (the links with a correction: what their parts weigh, and what it adds)
+    weighed: list = []   # (those links as their parts weigh them, against the inertial given: does the builder's own weighing agree?)
     for L in order:
         ln = _name(L["name"])
         j = L.get("joint") or {}
@@ -386,10 +391,16 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
         dens, kgs = part_mass(L, ids) if part_mass else (rho, None)   # (each part's own material, fill or mass; else the link's)
         mass, com, I, warn, merged, part_meshes = inertial([(meshes[f"v{i}"].astype(float), meshes[f"f{i}"]) for i in ids], dens,
                                                            L.get("mass_kg") or None, [exact.get(i) for i in ids] if exact else None, kgs)
+        if L.get("correction") and not L.get("inertial") and not L.get("mass_kg"):   # (what the parts' weighing misses: calibrate.py)
+            own = mass
+            mass, com, I = calibrate.add(L, mass, com, I)
+            corrected.append({"link": ln, "parts_kg": round(own, 4), "correction_kg": round(mass - own, 4), "total_kg": round(mass, 4)})
         if L.get("inertial"):   # (a given inertial, the reference's: mass, centre and inertia as they are; the parts only for the shapes)
-            gi = L["inertial"]
+            gi, own = L["inertial"], (mass, com, I)
             mass, com, I = float(gi["mass"]), np.asarray(gi["com_mm"], float) * 1e-3, np.asarray(gi["I"], float)
-            warn = list(warn) + [f"its inertial given ({gi.get('from') or 'typed'})"]
+            given.setdefault(gi.get("from") or "typed", []).append(ln)
+            weighed.append({"link": ln, "mass_pct": round(100 * (own[0] / mass - 1), 2), "com_mm": round(float(np.linalg.norm(own[1] - com)) * 1e3, 2),
+                            "inertia_pct": [round(100 * (float(a / b) - 1), 1) for a, b in zip(np.linalg.eigvalsh(own[2]), np.linalg.eigvalsh(I))]})
         to_link = lambda m: trimesh.Trimesh(np.asarray(m.vertices) - o, m.faces, process=False)  # noqa: E731  (the link's frame)
         shift = to_link(merged)
         visuals = []   # [(path, #rrggbb or None, mesh)]
@@ -418,9 +429,9 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
         link = ET.SubElement(robot, "link", name=ln)
         inr = ET.SubElement(link, "inertial")
         c = com - o
-        ET.SubElement(inr, "origin", xyz=" ".join(f"{x:.6g}" for x in c), rpy="0 0 0")
-        ET.SubElement(inr, "mass", value=f"{mass:.6g}")
-        ET.SubElement(inr, "inertia", ixx=f"{I[0, 0]:.6g}", ixy=f"{I[0, 1]:.6g}", ixz=f"{I[0, 2]:.6g}", iyy=f"{I[1, 1]:.6g}", iyz=f"{I[1, 2]:.6g}", izz=f"{I[2, 2]:.6g}")
+        ET.SubElement(inr, "origin", xyz=" ".join(f"{x:.9g}" for x in c), rpy="0 0 0")
+        ET.SubElement(inr, "mass", value=f"{mass:.9g}")
+        ET.SubElement(inr, "inertia", ixx=f"{I[0, 0]:.9g}", ixy=f"{I[0, 1]:.9g}", ixz=f"{I[0, 2]:.9g}", iyy=f"{I[1, 1]:.9g}", iyz=f"{I[1, 2]:.9g}", izz=f"{I[2, 2]:.9g}")
         for vp, hx, _ in visuals:
             e = ET.SubElement(link, "visual")
             ET.SubElement(e, "origin", xyz="0 0 0", rpy="0 0 0")
@@ -448,21 +459,25 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
         je = ET.SubElement(robot, "joint", name=_name(j.get("name") or f"{ln}_joint"), type=typ)
         ET.SubElement(je, "parent", link=pn)
         ET.SubElement(je, "child", link=ln)
-        ET.SubElement(je, "origin", xyz=" ".join(f"{x:.6g}" for x in origins[ln] - origins[pn]), rpy="0 0 0")
+        ET.SubElement(je, "origin", xyz=" ".join(f"{x:.9g}" for x in origins[ln] - origins[pn]), rpy="0 0 0")
         if typ != "fixed":
-            ET.SubElement(je, "axis", xyz=" ".join(f"{x:.6g}" for x in _unit(j["axis"])))
+            ET.SubElement(je, "axis", xyz=" ".join(f"{x:.9g}" for x in _unit(j["axis"])))
         if typ in ("revolute", "prismatic"):
             k = math.pi / 180 if typ == "revolute" else 1e-3  # degrees, or millimetres
             lo, hi = float(j.get("lower", j.get("lower_deg", -180))) * k, float(j.get("upper", j.get("upper_deg", 180))) * k
             if lo >= hi:
                 raise ValueError(f"joint {je.get('name')}: the lower limit must be below the upper")
-            ET.SubElement(je, "limit", lower=f"{lo:.6g}", upper=f"{hi:.6g}", effort=f"{float(j.get('effort', 100)):.6g}", velocity=f"{float(j.get('velocity', 3.0)):.6g}")
+            ET.SubElement(je, "limit", lower=f"{lo:.9g}", upper=f"{hi:.9g}", effort=f"{float(j.get('effort', 100)):.9g}", velocity=f"{float(j.get('velocity', 3.0)):.9g}")
         elif typ == "continuous":
-            ET.SubElement(je, "limit", effort=f"{float(j.get('effort', 100)):.6g}", velocity=f"{float(j.get('velocity', 3.0)):.6g}")
+            ET.SubElement(je, "limit", effort=f"{float(j.get('effort', 100)):.9g}", velocity=f"{float(j.get('velocity', 3.0)):.9g}")
+        if j.get("mimic") and typ != "fixed":   # (a joint that follows another: a gripper's second finger)
+            mi = j["mimic"]
+            ET.SubElement(je, "mimic", joint=_name(mi["joint"]), multiplier=f"{float(mi.get('multiplier', 1)):.9g}", offset=f"{float(mi.get('offset', 0)):.9g}")
     ET.indent(robot)
     urdf = out / f"{name}.urdf"
     urdf.write_text('<?xml version="1.0"?>\n' + ET.tostring(robot, encoding="unicode") + "\n", encoding="utf-8")
-    return dict(urdf=str(urdf), links=rows, warnings=warnings, total_mass_kg=round(sum(r["mass_kg"] for r in rows), 4))
+    warnings += [f"mass and inertia given, not from the parts ({src}): {', '.join(ls)}" for src, ls in given.items()]
+    return dict(urdf=str(urdf), links=rows, warnings=warnings, weighed=weighed, corrected=corrected, total_mass_kg=round(sum(r["mass_kg"] for r in rows), 4))
 
 
 def main(argv=None) -> int:

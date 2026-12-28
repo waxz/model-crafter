@@ -144,9 +144,30 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
   origin, frame, sense, link length, limits, torque and speed, each link's mass, centre and inertia. On the reBot, after Make it agree
   with every option: every origin and frame 0 mm and 0° off, lengths 20.08 / 264 / 248.54 / 78.31 mm as Seeed's, masses, centres and
   inertias equal (4.929 kg), torques 27 and 7 N·m. Without them, the CAD's own joints already give Seeed's link lengths to 0.1 mm.
+- **Builder Config** (Robot or Export → Builder Config): a robot saved before for the same STEP is loaded instead of starting from
+  nothing: its links and parts, joints, frames, limits, masses, reference and the builder's options. Looked for beside the STEP
+  (`<file>.robot.json`), in this repository's [configs/](configs) and in robot-studio's examples; it fits when its parts (name, volume,
+  place) are in the STEP. An output folder with no robot.json takes the first by itself; a robot already begun is never replaced by
+  itself (the Assembly card offers it), and is kept beside as `robot.before-….json` when a config is loaded over it.
+- **Take the reference's robot** (Check Robot → Reference; `build --reference URDF`): the robot made the vendor's, whole: its links and
+  joints by its names (fixed joints, a gripper's fingers and the joint that mimics the other too), frames, limits, drives, inertias and
+  colours. The STEP is laid on the reference's meshes (turned about z, shifted) and each part goes to the link whose mesh it lies on; a
+  STEP drawn in another pose than the URDF's zero is refused. Create URDF then says whether the URDF is the same robot, link by link
+  and joint by joint. The shapes stay the STEP's. On the reBot (configs/rebot_b601_dm.json) against Seeed's URDF: 10 links and 9 joints,
+  4.929 kg, limits equal, origins within 0.000001 mm, frames within 0.0003°; over 200 poses the gravity torques within 4e-6 N·m. The
+  surfaces are 0.15 mm apart (median); link6's gripper connector differs by 3.5 mm (the STEP's part is not quite the mesh's).
+- **Masses and inertias, the reference's and still live** (Create URDF → Inertia): an inertial taken from the reference is exact but dead:
+  another motor does not change it. "Weigh the parts, corrected to the reference" keeps the difference instead: each link is what its
+  parts and motors weigh (materials, fills, datasheet masses) plus a fixed correction in mass, centre and inertia (`calibrate.py`,
+  robot.json `correction`). As it stands the URDF has the reference's numbers; a motor 100 g heavier adds its 100 g, where it sits. The
+  reBot's config is made so: 7 motors at their datasheet mass (3 × 0.375, 4 × 0.300 kg), the parts by Seeed's bill of materials, 4.609 kg
+  in all, corrections of 0.320 kg (most in end_link, 0.233, and link2, 0.122). A correction is not a body: it may be negative (the
+  fingers). With given inertials, `build.inertia: parts` writes the bare weighing, and the result tells the two apart.
+- **The controller's joints** (Create URDF): with a tip chosen, the robotnode config commands the joints down to it; those past it (a
+  gripper's fingers) and those that mimic another are left out, and said so.
 - **Reproducible**: everything a robot is made from (links, joints, frames, tip, part masses, motors, given inertials, the reference,
   the builder's options) is in robot.json; the export puts a copy beside the URDF (robot/<name>.model-crafter.json) and Export to
-  Studio as the project's cad.spec (cad_robot.json). `python -m model_crafter build STEP --spec robot.json --out DIR` makes it again
+  Studio as the project's cad.spec (cad_robot.json). `python -m model_crafter build STEP [--spec robot.json] --out DIR` makes it again
   without the page; on the reBot the URDF and the drive file came out byte for byte the same.
 - **The builder's options in the robot's file**: engine, visual detail, collision, simulator, drives, controller, colours, the
   studio folder and the reference are kept in robot.json, so an export is made the same way again.

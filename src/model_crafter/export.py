@@ -61,6 +61,8 @@ def own_build(model, spec: dict, work: Path, collision: str = "parts", colors: b
     pc = part_colors(model, spec) if colors else None   # (before the names are cleaned: the parts' ids are what count)
     spec = {**spec, "name": _name(spec.get("name")),
             "links": [{**L, "name": ub._name(L["name"]), "parent": ub._name(L["parent"]) if L.get("parent") else None} for L in spec["links"]]}
+    if (spec.get("build") or {}).get("inertia") == "parts":   # (the builder's own weighing, in place of the inertials given)
+        spec["links"] = [{**L, "inertial": None} for L in spec["links"]]
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -70,13 +72,14 @@ def own_build(model, spec: dict, work: Path, collision: str = "parts", colors: b
     res = ub.build(spec, model.meshes(), model.parts, work, {k: {"rho": v} for k, v in materials().items()}, collision=collision, colors=pc,
                    exact=exact or None, part_mass=part_mass_model(spec))
     used = sorted({h for r in res.get("links") or [] for h in r.get("visual_colors") or []})
-    return {"urdf": res["urdf"], "warnings": res.get("warnings", []), "links": res.get("links"), "colors": used,
+    return {"urdf": res["urdf"], "warnings": res.get("warnings", []), "links": res.get("links"), "colors": used, "weighed": res.get("weighed"), "corrected": res.get("corrected"),
             "masses": "exact (the STEP's solids)" if exact else "from the meshes"}
 
 
 # ---------------------------------------------------------------- the checks
 def urdf_robot(urdf: Path) -> dict:
-    """{joints: the moving ones [(name, type, effort)], tip: the end of the longest chain}."""
+    """{joints: the moving ones [(name, type, effort)], tip: the end of the longest chain, mimic: those that follow another, up: {link:
+    the joint it hangs on, its parent}}."""
     root = ET.parse(urdf).getroot()
     parent = {j.find("child").get("link"): j.find("parent").get("link") for j in root.findall("joint")}
     depth = {}
@@ -90,7 +93,9 @@ def urdf_robot(urdf: Path) -> dict:
         if j.get("type") in ("revolute", "continuous", "prismatic"):
             lim = j.find("limit")
             moving.append((j.get("name"), j.get("type"), float(lim.get("effort", 10)) if lim is not None else 10.0))
-    return {"joints": moving, "tip": max(depth, key=lambda n: depth[n]) if depth else ""}
+    return {"joints": moving, "tip": max(depth, key=lambda n: depth[n]) if depth else "",
+            "mimic": [j.get("name") for j in root.findall("joint") if j.find("mimic") is not None],
+            "up": {j.find("child").get("link"): (j.get("name"), j.find("parent").get("link")) for j in root.findall("joint")}}
 
 
 def _world_links(root) -> set:
@@ -331,6 +336,15 @@ def install(out: Path, urdf: Path, name: str, runner: str = "none", actuator: st
     r = urdf_robot(target)
     if tip:
         r["tip"] = tip
+    left = []
+    if spec and (spec.get("tip") or {}).get("link"):   # (a tip chosen: the controller has the joints down to it; a gripper's fingers past it, no)
+        chain, n = set(), r["tip"]
+        while n in r["up"] and len(chain) < 1000:
+            jn, n = r["up"][n]
+            chain.add(jn)
+        left = [n for n, _, _ in r["joints"] if n not in chain]
+    left += [n for n in r["mimic"] if n not in left]
+    r["joints"] = [j for j in r["joints"] if j[0] not in left]
     vel = {j.get("name"): float(j.find("limit").get("velocity", 3.0)) for j in ET.parse(target).getroot().findall("joint") if j.find("limit") is not None}
     from model_crafter import motors
 
@@ -356,6 +370,8 @@ project:
 robots:
   - robot/{name}.yaml
 """)
+    if left:
+        notes = [*notes, f"not commanded (past the tip, or following another joint): {', '.join(left)}"]
     return {"config": str(cfg), "project": str(out / "project.yaml"), "urdf": str(target), "joints": [n for n, _, _ in r["joints"]], "tip": r["tip"],
             "drive": {"simulator": runner, "actuator": ACTUATORS[actuator][0], "control": control, "kp": kp, "kd": kd, "notes": notes}}
 
@@ -444,6 +460,8 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
     if eng == "solidcraft" and spec.get("part_mass"):
         built.setdefault("warnings", []).insert(0, f"SolidCraft takes each link's material only: the {len(spec['part_mass'])} parts' own materials, "
                                                    "fills and masses are not in this URDF (the own engine has them)")
+    if eng == "solidcraft" and any(L.get("correction") or L.get("inertial") for L in spec["links"]):
+        built.setdefault("warnings", []).insert(0, "SolidCraft weighs the parts itself: the links' given inertials and corrections are not in this URDF (the own engine has them)")
     from model_crafter import frames
     from model_crafter import urdf_builder as ub
     from model_crafter.solidcraft import PREFIX
@@ -458,19 +476,23 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
         built["visuals"] = frames.simplify_visuals(Path(built["urdf"]), detail)
     log("link frames and the end effector")
     tip = frames.reframe(Path(built["urdf"]), spec, names)
-    if reference and not Path(reference).expanduser().is_file():
-        raise ValueError(f"no reference URDF at {reference}")
+    from model_crafter.reference import ref_path, same_robot
+
+    ref = ref_path(reference)
     log("validating")
     val = validate(Path(built["urdf"]))
     from model_crafter import review
 
     findings = review.review_urdf(Path(built["urdf"]), spec)
     cmp = None
-    if reference:
+    if reference and ref is None:   # (the robot's own numbers are in its file: it is built, only not compared)
+        findings.append({"level": "warn", "step": "reference", "title": "not compared: the reference URDF is not on this machine", "detail": str(reference), "fix": {"do": "reference"}})
+    elif reference:
         log("comparing with the reference")
         try:
-            cmp = review.agreement(Path(built["urdf"]), Path(reference).expanduser())
+            cmp = review.agreement(Path(built["urdf"]), ref)
             findings += cmp["findings"]
+            cmp["same"] = same_robot(Path(built["urdf"]), ref)
         except Exception as e:  # noqa: BLE001
             findings.append({"level": "warn", "step": "urdf", "title": "the reference could not be compared", "detail": f"{type(e).__name__}: {e}", "fix": None})
     inst = install(model.out, Path(built["urdf"]), _name(spec["name"]), runner, actuator, control, tip=tip, spec=spec)
@@ -485,4 +507,5 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
             "urdf_links": len(root.findall("link")), "urdf_joints": len(root.findall("joint")),
             "mass_kg": round(sum(float(m.get("value")) for m in root.iter("mass")), 4),
             "matched": built.get("matched"), "parts": built.get("parts"), "merged": built.get("merged"), "visuals": built.get("visuals"),
+            "weighed": built.get("weighed"), "corrected": built.get("corrected"),
             "review": findings, "compare": cmp, "reference": reference, **inst}

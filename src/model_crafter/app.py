@@ -47,7 +47,7 @@ import numpy as np
 
 from model_crafter import export as ex
 from model_crafter import solidcraft
-from model_crafter.model import Model, auto_joints, clean_build, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, links_from_subs, materials, new_joint, part_category, part_mass_model
+from model_crafter.model import Model, auto_joints, clean_build, clean_correction, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, links_from_subs, materials, new_joint, part_category, part_mass_model
 
 WEB = Path(__file__).resolve().parent / "web"
 REPO = Path(__file__).resolve().parents[2]
@@ -483,13 +483,14 @@ class Crafter:
     def link_masses(self) -> dict:
         """{link: (kg, centre of mass m, as built)} from the STEP's solids (exact; the meshes until they are read) and each link's
         material or typed mass (kept per link)."""
+        from model_crafter import calibrate
         from model_crafter import urdf_builder as ub
 
         z, out = self.model.meshes(), {}
         for L in self.model.spec["links"]:
             pm = self.model.spec.get("part_mass") or {}
             key = (tuple(L["parts"]), L.get("material"), L.get("mass_kg"), bool(self.exact_now()), tuple(str(pm.get(str(i))) for i in L["parts"]),
-                   str(L.get("inertial")))
+                   str(L.get("inertial")), str(L.get("correction")))
             if self._mass_cache.get(L["name"], (None,))[0] != key:
                 ids = [i for i in L["parts"] if f"v{i}" in z.files]
                 if ids:
@@ -497,6 +498,7 @@ class Crafter:
                     dens, kgs = part_mass_model(self.model.spec)(L, ids)
                     m, com, *_ = ub.inertial([(z[f"v{i}"].astype(float), z[f"f{i}"]) for i in ids], dens, L.get("mass_kg") or None,
                                              [ex.get(i) for i in ids] if ex else None, kgs)
+                    m, com, _ = calibrate.add(L, m, com, np.eye(3))
                     val = (float(m), [float(x) for x in com])
                     if L.get("inertial"):   # (given: the reference's)
                         val = (float(L["inertial"]["mass"]), [float(x) * 1e-3 for x in L["inertial"]["com_mm"]])
@@ -654,6 +656,16 @@ class Crafter:
             v2, up2 = rot(v, k, s * a), rot(up, k, s * a)
         self.ui.set_camera(tuple(at + v2), tuple(at), up=tuple(n(up2)))
 
+    def _new_spec(self, spec: dict) -> None:
+        """Another robot in the open one's place: saved, drawn, its masses and motion made again."""
+        self.sim_off()
+        with self.lock:
+            self.model.spec = spec
+            self.model.save_spec()
+        self.sim, self._mass_cache, self.open_link = None, {}, 0
+        self.draw_tint()
+        self.draw_arrows()
+
     # ---------------------------------------------------------------- the API
     def _need(self):
         if not self.loaded:
@@ -670,7 +682,7 @@ class Crafter:
                               for p in m.parts] if self.loaded else [],
                     "spec": m.spec, "materials": materials(), "solidcraft": bool(solidcraft.cli()), "job": self.job,
                     "view": self.view_state(), "tint": self.tint_on, "arrows": self.arrows, "open_link": self.open_link,
-                    "solidcraft_web": bool(self.ui.mounts), "report": m.remap_report}
+                    "solidcraft_web": bool(self.ui.mounts), "report": m.remap_report, "config": m.config}
 
         @ui.post("/api/view")
         def view(b):
@@ -846,7 +858,8 @@ class Crafter:
                 links.append({"name": n, "parts": sorted({int(i) for i in L.get("parts") or [] if int(i) in valid}), "material": L.get("material") or "aluminium 6061-T6",
                               "mass_kg": float(L["mass_kg"]) if L.get("mass_kg") else None, "parent": L.get("parent") or None,
                               "joint": ({**new_joint(k), **J, "name": clean_name(J.get("name"), f"j{k}")} if J else None),
-                              "color": L.get("color") if HEX.fullmatch(str(L.get("color") or "")) else None, "frame": clean_frame(L.get("frame")), "inertial": clean_inertial(L.get("inertial"))})
+                              "color": L.get("color") if HEX.fullmatch(str(L.get("color") or "")) else None, "frame": clean_frame(L.get("frame")), "inertial": clean_inertial(L.get("inertial")),
+                              "correction": clean_correction(L.get("correction"))})
             colors = {str(int(k)): v.lower() for k, v in (s.get("colors") or {}).items() if int(k) in valid and HEX.fullmatch(str(v))}
             with self.lock:
                 self.model.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
@@ -903,30 +916,77 @@ class Crafter:
 
         @ui.post("/api/reference")
         def reference(b):
-            """{op: compare | agree, path?, what?: [senses, facing, limits, masses]}: the robot against its reference URDF (the spec's,
-            or path), or the spec changed to agree with it."""
+            """{op: compare | agree | take | calibrate, path?, what?: [senses, facing, limits, masses]}: the robot against its reference URDF (the spec's,
+            or path), the spec changed to agree with it, or the reference's whole robot taken over."""
             self._need()
             from model_crafter import review
+
+            from model_crafter.reference import from_reference, need_ref
 
             path = clean_reference(b.get("path")) or self.model.spec.get("reference")
             if not path:
                 raise E("no reference URDF: type its path")
-            if not Path(path).expanduser().is_file():
-                raise E(f"no file {path}")
+            try:
+                file = need_ref(path)
+            except ValueError as e:
+                raise E(str(e)) from None
+            if b.get("op") == "take":   # (the reference's robot: its links, joints, frames, limits, inertias; the STEP's parts its shapes)
+                try:
+                    spec, rep = from_reference(self.model, file, log=self._say)
+                except ValueError as e:
+                    raise E(str(e)) from None
+                finally:
+                    self._say(f"{len(self.model.parts)} parts")
+                spec["reference"] = path
+                self._new_spec(spec)
+                return {"spec": self.model.spec, "report": rep, "compare": review.compare_spec(self.model.spec, self.link_masses(), file)}
+            if b.get("op") == "calibrate":   # (the inertials given made corrections on what the parts weigh: the parts count again)
+                from model_crafter import calibrate
+
+                spec = json.loads(json.dumps(self.model.spec))
+                rows = calibrate.calibrate(self.model, spec)
+                if not rows:
+                    raise E("no link has a given inertial: Take the reference's robot, or Make it agree → inertias, first")
+                self._new_spec(spec)
+                return {"spec": self.model.spec, "links": rows, "compare": review.compare_spec(self.model.spec, self.link_masses(), file)}
             if b.get("op") == "agree":
                 with self.lock:
-                    spec, done = review.make_agree(self.model.spec, self.link_masses(), Path(path), list(b.get("what") or []))
+                    spec, done = review.make_agree(self.model.spec, self.link_masses(), file, list(b.get("what") or []))
                     spec["reference"] = path
                     self.model.spec = spec
                     self.model.save_spec()
                 self._mass_cache = {}
                 self.draw_arrows()
                 self._sim_sync()
-                return {"spec": self.model.spec, "done": done, "compare": review.compare_spec(self.model.spec, self.link_masses(), Path(path))}
-            c = review.compare_spec(self.model.spec, self.link_masses(), Path(path))
+                return {"spec": self.model.spec, "done": done, "compare": review.compare_spec(self.model.spec, self.link_masses(), file)}
+            c = review.compare_spec(self.model.spec, self.link_masses(), file)
             for r in c["rows"]:
                 r["limits"] = [list(x) if x else None for x in r["limits"]]
             return {"compare": c}
+
+        @ui.get("/api/configs")
+        def configs_list(q):
+            """The builder configs that fit this STEP (configs.find), and the one the robot was loaded from."""
+            self._need()
+            from model_crafter import configs
+
+            return {"configs": configs.find(self.model.step, self.model.parts), "current": self.model.config}
+
+        @ui.post("/api/config")
+        def config_load(b):
+            """{path}: a builder config (robot.json) loaded into the open robot; the robot before it is kept beside it."""
+            self._need()
+            from model_crafter import configs
+
+            if self.job.get("state") == "running":
+                raise E("an export is running: load it when it is done")
+            try:
+                with self.lock:
+                    self.model.config = configs.load(self.model, Path(str(b.get("path") or "")), log=lambda s: None)
+            except (ValueError, OSError) as e:
+                raise E(str(e)) from None
+            self._new_spec(self.model.spec)
+            return {"spec": self.model.spec, "config": self.model.config}
 
         @ui.post("/api/links_from_subs")
         def from_subs(b):
@@ -961,6 +1021,7 @@ class Crafter:
         @ui.post("/api/masses")
         def masses(b):
             self._need()
+            from model_crafter import calibrate
             from model_crafter import urdf_builder as ub
 
             z = self.model.meshes()
@@ -974,11 +1035,13 @@ class Crafter:
                 dens, kgs = part_mass_model(self.model.spec)(L, ids)
                 m, com, I, warn, _, _ = ub.inertial([(z[f"v{i}"].astype(float), z[f"f{i}"]) for i in ids], dens, L.get("mass_kg") or None,
                                                     [ex.get(i) for i in ids] if ex else None, kgs)
+                own = m
+                m, com, I = calibrate.add(L, m, com, I)
                 if L.get("inertial"):   # (given: the reference's)
                     m, com, I = float(L["inertial"]["mass"]), np.asarray(L["inertial"]["com_mm"], float) * 1e-3, np.asarray(L["inertial"]["I"], float)
                     warn = list(warn) + [f"given: {L['inertial'].get('from') or 'typed'}"]
                 rows.append({"link": L["name"], "parts": len(ids), "mass_kg": round(float(m), 4), "com_mm": [round(float(x) * 1e3, 1) for x in com],
-                             "given": bool(L.get("inertial")),
+                             "given": bool(L.get("inertial")), "correction_kg": round(float(m - own), 4) if L.get("correction") and not L.get("inertial") else None,
                              "inertia_diag": [float(f"{I[i, i]:.4g}") for i in range(3)], "warnings": warn})
             return {"links": rows, "total_kg": round(sum(r.get("mass_kg") or 0 for r in rows), 4),
                     "source": "exact, from the STEP's solids" if self.model.exact_mass() else "from the meshes", "parts": self.mass_parts()}

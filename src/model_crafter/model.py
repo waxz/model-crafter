@@ -84,6 +84,7 @@ def part_category(p: dict) -> str | None:
 BUILD_KEYS = {   # the URDF builder's options, kept in the robot's file (robot.json "build") so an export is made the same way again
     "engine": ("auto", "own", "solidcraft"), "detail": ("normal", "fine", "coarse", "full"), "collision": ("parts", "hull", "decompose"),
     "runner": ("none", "mujoco", "steel", "isaac"), "actuator": ("position", "pd_dc_motor", "mit"), "control": ("position", "mit"),
+    "inertia": ("given", "parts"),   # links with a given inertial (the reference's): that one, or their parts weighed
 }
 
 
@@ -150,6 +151,12 @@ def part_mass_model(spec: dict):
     return f
 
 
+def clean_correction(d):
+    from model_crafter.calibrate import clean
+
+    return clean(d) if isinstance(d, dict) else None
+
+
 def clean_inertial(d):
     """A link's given inertial (the reference's, taken over): {mass kg, com_mm [3] (CAD, as built), I [[3x3]] kg m² about the com in the
     CAD's axes, from: where it came from}; None: from its parts."""
@@ -208,6 +215,7 @@ class Model:
         self.cache = self.out / "cache" / f"{stem}-{int(self.step.stat().st_mtime)}"
         self.info: dict | None = None
         self.remap_report: dict | None = None
+        self.config: dict | None = None   # (the builder config the robot was loaded from, configs.row)
         self.parts: list[dict] = []
         self.spec: dict = {"name": clean_name(self.step.stem.split("_v")[0].lower(), "robot"), "origin_mm": [0.0, 0.0, 0.0], "links": [new_link(0)]}
         self._axes_faces = None
@@ -294,6 +302,12 @@ class Model:
         if not self.spec_file.is_file() and getattr(self, "spec_from", None):   # a start: a studio's cad_robot.json, or another robot.json
             self.load_spec(self.spec_from)
             self.save_spec()
+        elif not self.spec_file.is_file():   # (a robot made before for this STEP: its builder config, not an empty robot)
+            from model_crafter import configs
+
+            found = configs.find(self.step, self.parts)
+            if found:
+                self.config = configs.load(self, Path(found[0]["path"]), log)
         self.load_spec()
         if self.spec_file.is_file():   # (the parts' identity written, so an edited file's parts are found again)
             self.save_spec()
@@ -343,7 +357,8 @@ class Model:
             links.append({"name": clean_name(L.get("name")), "parts": [i for i in ids if i in valid],
                           "material": L.get("material") or "aluminium 6061-T6", "mass_kg": L.get("mass_kg") or None,
                           "parent": L.get("parent") or None, "joint": ({**new_joint(k), **J} if L.get("parent") else None), "color": L.get("color") or None,
-                          "frame": clean_frame(L.get("frame")), "inertial": clean_inertial(L.get("inertial"))})
+                          "frame": clean_frame(L.get("frame")), "inertial": clean_inertial(L.get("inertial")),
+                          "correction": clean_correction(L.get("correction"))})
         colors = {}   # the colours bound to parts (by the person), carried over as the links' parts are
         for k, v in (s.get("colors") or {}).items():
             for j in (moved.get(int(k), []) if moved is not None else [int(k)]):

@@ -21,6 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
+from model_crafter.reference import need_ref
+
 DENSITY_RANGE = (300.0, 8000.0)    # kg/m^3: a link's mass over its parts' volume outside this is suspect
 VISUAL_FACES_MAX = 400_000         # all the visual meshes: more and the studio's view and Isaac Sim slow down
 URDF_LINKS_MAX = 40                # more URDF links than this: a link a part (the viewer moves one node a joint, every frame)
@@ -107,7 +109,7 @@ def review_spec(model, spec: dict, link_mass: dict | None = None, axes: list | N
             out.append(_f("fail", "joints", f"{L['name']} hangs on {L['parent']}, which is not a link", "choose its parent", do="link", link=L["name"]))
     for L in joints:
         J = L["joint"]
-        if axes is not None and not any(on_bore(a, J["axis"], J["origin_mm"]) for a in axes):
+        if axes is not None and J.get("type") != "prismatic" and not any(on_bore(a, J["axis"], J["origin_mm"]) for a in axes):
             out.append(_f("warn", "joints", f"{J['name']} is on no bore or shaft",
                           f"its axis {tuple(round(x, 3) for x in J['axis'])} through {tuple(round(x, 1) for x in J['origin_mm'])} mm meets no detected axis "
                           f"of the parts: pick its bore (Joint → Pick an axis in the 3D view)", do="joint", link=L["name"]))
@@ -188,7 +190,7 @@ def review_spec(model, spec: dict, link_mass: dict | None = None, axes: list | N
             out.append(_f("info", "mass", f"typed masses: {', '.join(typed)}", "these links' masses are typed: their parts' own masses only share it out", do="mass"))
     if spec.get("reference") and link_mass:
         try:
-            out += compare_spec(spec, link_mass, Path(spec["reference"]))["findings"]
+            out += compare_spec(spec, link_mass, need_ref(spec["reference"]))["findings"]
         except Exception as e:  # noqa: BLE001
             out.append(_f("warn", "reference", "the reference URDF could not be read", f"{spec['reference']}: {type(e).__name__}: {e}", do="reference"))
     return out
@@ -363,7 +365,7 @@ def reference_joints(ref: Path) -> dict:
 
     import pinocchio as pin
 
-    ref = Path(ref).expanduser()
+    ref = need_ref(ref)
     key = (str(ref), ref.stat().st_mtime)
     if key in _REF_CACHE:
         return _REF_CACHE[key]
@@ -418,6 +420,19 @@ def chain_joints(spec: dict) -> list:
     return out + rest
 
 
+def with_fixed(spec: dict, link_mass: dict) -> dict:
+    """{link: (kg,)} with the links fixed to it counted in (a gripper's palm with the last link): the body its joint moves."""
+    par = {L["name"]: L.get("parent") for L in spec["links"]}
+    fixed = {L["name"] for L in spec["links"] if L.get("parent") and (L.get("joint") or {}).get("type") == "fixed"}
+    out = {n: 0.0 for n in par}
+    for n in par:
+        t = n
+        while t in fixed:
+            t = par[t]
+        out[t] = out.get(t, 0.0) + float((link_mass.get(n) or (0.0,))[0])
+    return {n: (v,) for n, v in out.items()}
+
+
 def compare_spec(spec: dict, link_mass: dict, ref: Path) -> dict:
     """The robot's definition against a reference URDF: each moving joint (in chain order) where its axis is and the sense it turns,
     with the reference turned about z to fit (and the base frame that would make it face as the reference does), the mass each
@@ -425,6 +440,7 @@ def compare_spec(spec: dict, link_mass: dict, ref: Path) -> dict:
     from model_crafter.frames import frame_matrix
 
     R = reference_joints(ref)
+    link_mass = with_fixed(spec, link_mass)
     base = next((L for L in spec["links"] if not L.get("parent")), spec["links"][0])
     Rb = frame_matrix(base.get("frame"))
     o = np.asarray(spec.get("origin_mm") or [0, 0, 0], float) * 1e-3
@@ -558,6 +574,10 @@ def make_agree(spec: dict, link_mass: dict, ref: Path, what: list) -> tuple[dict
     sp = copy.deepcopy(spec)
     by = {L["name"]: L for L in sp["links"]}
     done = []
+    lumped = {L["parent"] for L in sp["links"] if L.get("parent") and (L.get("joint") or {}).get("type") == "fixed"}
+    if lumped and {"inertias", "masses"} & set(what):   # (the reference's body has them in one: given to the link, the fixed ones would count twice)
+        what = [w for w in what if w not in ("inertias", "masses")]
+        done.append(f"masses left as they are: {', '.join(sorted(lumped))} has links fixed to it (Take the reference's robot sets each)")
     if "facing" in what and abs(c["yaw_deg"]) > 1:
         base = next(L for L in sp["links"] if not L.get("parent"))
         base["frame"] = c["base_frame"]

@@ -55,7 +55,7 @@ async function load() {
   if (st.job && (st.job.state === "done" || st.job.state === "failed")) S.job = st.job;
   if (S.job && S.job.state === "done" && !S.jobSig) S.jobSig = specSig();   // (an export from before this page: taken as current)
   vw.api("/api/edits").then((r) => { S.nedits = (r.edits || []).length; renderFlow(); }).catch(() => {});
-  renderTree(); renderRobotNav(); loadAxes(); loadColours(); status();
+  renderTree(); renderRobotNav(); loadAxes(); loadColours(); status(); loadConfigs();
   if (S.dlg) renderDialog();
   const nx = S.next;
   cue(nx ? `Next: ${nx.t} — ${nx.hint || nx.d}. (The workflow bar: a click on a step opens what it needs.)` : "The robot is built and checked: open it in robot-studio.");
@@ -238,6 +238,8 @@ function renderAsmCard() {
     robot ? h("div", { class: "bar", title: `${bigIn} of ${big.length} structural parts in links` }, h("span", { style: `width:${pct(bigIn, big.length)}%;background:#3a9a5b` }), h("span", { style: `width:${100 - pct(bigIn, big.length)}%;background:#f0b44c` })) : null,
     robot ? stat(unb.length ? "warn" : "ok", `${bigIn}/${big.length}`, `structural parts in ${links.length} links${unb.length ? "" : " ✓"}`, h("button", { class: "vw-btn small go", onclick: () => nav("robot"), title: "the Robot navigator" }, "Robot →"))
       : stat("warn", "–", "no robot yet: Robot → Links from Sub-assemblies", h("button", { class: "vw-btn small go", onclick: () => ribbon("robot") }, "Robot ▸")),
+    configWaits() ? stat("warn", "★", `a finished robot is saved for this STEP: ${configWaits().name} (${configWaits().links} links)`,
+      h("button", { class: "vw-btn small primary go", title: configWaits().path, onclick: () => openDialog("config") }, "Builder config…")) : null,
     robot && unb.length ? stat("bad", unb.length, `⚠ structural part${unb.length > 1 ? "s" : ""} in no link: not in the URDF`,
       h("span", { class: "go" }, h("button", { class: "vw-btn small", onclick: () => { select(unb.map((p) => p.id)); cue(`${unb.length} parts in no link selected: right click → Add to a link, or New Link.`); } }, "Select"),
         " ", h("button", { class: "vw-btn small" + (S.kind === "unbound" ? " primary" : ""), onclick: () => { S.kind = S.kind === "unbound" ? "all" : "unbound"; $("kindfilter").value = S.kind; renderTree(); } }, S.kind === "unbound" ? "List all" : "List them"))) : null,
@@ -563,6 +565,7 @@ function jointCheck(L) {   // a joint's state: on a detected axis (the bore it t
   if (!J || J.type === "fixed") return { ok: true, why: "fixed" };
   const on = S.axes.some((a) => onLine(a, J.axis, J.origin_mm));
   const lim = J.type === "revolute" && Math.abs(J.lower + 180) < 1e-6 && Math.abs(J.upper - 180) < 1e-6;
+  if (!on && J.type === "prismatic") return { ok: true, why: "a slide: on no bore, which it need not be" };
   if (!on) return { ok: false, why: "its axis is on no bore or shaft found in the parts" };
   if (lim) return { ok: true, soft: true, why: "on a bore; its limits are the default ±180°" };
   return { ok: true, why: "on a bore, limits set" };
@@ -583,7 +586,7 @@ function flowSteps() {
       go: () => { if (links.length < 2) { ribbon("robot"); cue("Robot → Links from Sub-assemblies makes a first robot (a link a sub-assembly), or select parts and New Link."); } else if (empty.length) openDialog("link", links.indexOf(empty[0])); else { nav("robot"); if (loose.length) { select(loose.map((p) => p.id)); cue(`${loose.length} structural parts in no link are selected: add them to a link (right click → Add to …), or leave them out.`); } } },
       hint: links.length < 2 ? "Robot → Links from Sub-assemblies makes a first robot." : "" },
     { k: "joints", n: 4, t: "Joints", st: !robotOk ? "todo" : !joints.length ? "todo" : worst(findingsOf("joints").filter((f) => f.level === "fail")) || (bad.length ? "warn" : worst(findingsOf("joints")) || "done"),
-      d: !joints.length ? "place the joints" : bad.length ? `${bad.length} of ${joints.length} not on a bore` : (() => { const f = findingsOf("joints").find((x) => x.level !== "info"); return f ? f.title : soft.length ? `${joints.length} on bores · ${soft.length} default limits` : `${joints.length} on bores`; })(),
+      d: !joints.length ? "place the joints" : bad.length ? `${bad.length} of ${joints.length} not on a bore` : (() => { const f = findingsOf("joints").find((x) => x.level !== "info"); return f ? f.title : soft.length ? `${joints.length} joints placed · ${soft.length} default limits` : `${joints.length} joints placed`; })(),
       go: () => { const f = findingsOf("joints").find((x) => x.level !== "info"); if (f && !bad.length) { openReview("joints"); return; } if (bad.length) openDialog("joint", links.indexOf(bad[0])); else if (!joints.length) { ribbon("robot"); cue("Robot → Joints from Axes puts each joint on the bore its link and parent share."); } else if (soft.length) openDialog("joint", links.indexOf(soft[0])); else nav("robot"); },
       hint: bad.length ? `Joint ${bad[0].joint.name}: ${jointCheck(bad[0]).why}. Robot → Joints from Axes, or edit it.` : "" },
     { k: "frames", n: 5, t: "Frames · tip", st: !robotOk ? "todo" : worst(findingsOf("frames")) || "done",
@@ -669,6 +672,7 @@ const DLG = {
   review: { title: () => "Check Robot", cue: "What is wrong or doubtful in the robot, step by step: each with its reason and a button to fix it.", spec: true },
   urdf: { title: () => "Create URDF", cue: "Choose the engine and Create: the URDF is checked and the robot folder written." },
   edit: { title: () => "Edit in SolidCraft", cue: "Edit the assembly in SolidCraft, then bring the STEP back: the robot's links keep their parts." },
+  config: { title: () => "Builder Config", cue: "A robot saved before for this STEP: Load it, then Create URDF makes the same robot again." },
   open: { title: () => "Open STEP", cue: "A STEP on this computer, or one from yours: the robot's links are carried over." },
   adelete: { title: () => "Delete Parts", cue: "Select the parts to take out of the assembly, then Delete. Undo Edit brings them back." },
   amove: { title: () => "Move / Rotate", cue: "Select parts (a whole sub-assembly moves as one), give a translation and a rotation, then Move." },
@@ -716,7 +720,7 @@ function renderDialog() {
     h("button", { class: "dl-ok", title: "OK (Enter)", onclick: () => closeDialog(true) }, "✓"),
     DLG[d.kind].spec ? h("button", { class: "dl-apply", title: "Apply: keep the dialog open", onclick: applyDialog }, "Apply") : null,
     h("button", { class: "dl-cancel", title: DLG[d.kind].spec ? "Cancel: undo what this dialog changed (Esc)" : "Close (Esc)", onclick: () => closeDialog(false) }, "✕"));
-  const body = { link: linkBody, joint: jointBody, explode: explodeBody, measure: measureBody, mass: massBody, urdf: urdfBody, edit: editBody, open: openBody,
+  const body = { link: linkBody, joint: jointBody, explode: explodeBody, measure: measureBody, mass: massBody, urdf: urdfBody, edit: editBody, open: openBody, config: configBody,
     adelete: adeleteBody, amove: amoveBody, areplace: areplaceBody, ainsert: ainsertBody, joints: jointsBody, studio: studioBody, review: reviewBody }[d.kind](d.k);
   put(el, head, h("div", { class: "dl-body" }, body));
   el.querySelector(".dl-body").scrollTop = keep;
@@ -756,7 +760,9 @@ function linkBody(k) {
         L.mass_kg ? h("button", { class: "vw-btn small", onclick: () => set(() => { L.mass_kg = null; }) }, "✕ from its parts") : null),
       L.mass_kg ? h("div", { class: "mc-warn" }, `Typed: ${L.mass_kg} kg replaces what its parts weigh; they only share it out.`) : null,
       L.inertial ? row(h("span", { class: "mc-warn" }, `Given: ${fmt(L.inertial.mass, 4)} kg, its centre and inertia (${L.inertial.from || "typed"}): its parts do not weigh.`),
-        h("button", { class: "vw-btn small", onclick: () => set(() => { L.inertial = null; }) }, "✕ weigh its parts")) : null),
+        h("button", { class: "vw-btn small", onclick: () => set(() => { L.inertial = null; }) }, "✕ weigh its parts")) : null,
+      !L.inertial && L.correction ? row(h("span", { class: "vw-hint" }, `Correction ${L.correction.mass > 0 ? "+" : ""}${fmt(L.correction.mass, 4)} kg on what its parts weigh (to ${L.correction.from || "a given inertial"}).`),
+        h("button", { class: "vw-btn small", onclick: () => set(() => { L.correction = null; }) }, "✕ clear")) : null),
     grp("Colour", row(h("label", { class: "k" }, "link colour"), h("input", { type: "color", value: L.color || DEFAULT_HEX, onchange: (e) => set(() => { L.color = e.target.value; }) }),
         L.color ? h("button", { class: "vw-btn small", onclick: () => set(() => { L.color = null; }) }, "none") : null,
         h("button", { class: "vw-btn small", title: "bind this colour to every part of the link (over the STEP's)", onclick: () => bindColour(L.parts, L.color || DEFAULT_HEX) }, "to all its parts")),
@@ -1020,9 +1026,11 @@ function massBody() {
 // ---- the URDF builder's options: kept in the robot's file (robot.json "build"), so the next export (and the next person) makes it the same way
 const BUILD_DEFAULTS = { engine: "auto", chord: 0.1, collision: "parts", runner: "none", colors: true, detail: "normal", actuator: "position", control: "position" };
 function buildOpts() {
-  if (!S.urdfOpts) {
+  const key = JSON.stringify((S.spec && S.spec.build) || {});   // (another config loaded: its options, not the last ones shown)
+  if (!S.urdfOpts || S.urdfOptsKey !== key) {
+    S.urdfOptsKey = key;
     const raw = { ...BUILD_DEFAULTS, ...((S.spec && S.spec.build) || {}) };
-    S.urdfOpts = new Proxy(raw, { set(t, k, v) { t[k] = v; if (S.spec) { S.spec.build = { ...t }; saveSpec(); } return true; } });
+    S.urdfOpts = new Proxy(raw, { set(t, k, v) { t[k] = v; if (S.spec) { S.spec.build = { ...t }; S.urdfOptsKey = JSON.stringify(S.spec.build); saveSpec(); } return true; } });
   }
   return S.urdfOpts;
 }
@@ -1128,6 +1136,44 @@ async function refAgree(what) {
   cue(r.done.length ? `Made to agree: ${r.done.slice(0, 8).join(", ")}${r.done.length > 8 ? "…" : ""}.` : "Nothing to change: they agree.");
   if (S.dlg) renderDialog();
 }
+// the reference's whole robot: its links, joints, frames, limits and inertias, the STEP's parts its shapes
+async function refTake() {
+  cue("Laying the STEP on the reference's meshes…"); S.taking = true; renderDialog();
+  try {
+    const r = await api("/api/reference", { op: "take", path: S.spec.reference });
+    newRobot(r.spec); S.refCmp = r.compare; S.refTook = r.report;
+    cue(`The reference's robot: ${r.report.links.length} links, ${r.report.links.reduce((a, x) => a + x.parts, 0)} parts placed, ${r.report.fit_mm} mm apart (median). Export → Create URDF.`);
+  } finally { S.taking = false; if (S.dlg) renderDialog(); }
+}
+function newRobot(spec) {   // (another robot in the open one's place)
+  S.spec = spec; S.openLink = 0; S.refCmp = null; S.job = null; S.studioFolder = null;
+  arrowsSync(); renderRobotNav(); renderTree(); status(); reviewNow(); renderFlow();
+}
+// ---- the builder config: a robot made before for this STEP (robot.json), found or by its path
+async function loadConfigs() { try { S.configs = await vw.api("/api/configs"); } catch (e) { S.configs = { configs: [], current: null }; } if (S.dlg && S.dlg.kind === "config") renderDialog(); renderTree(); renderFlow(); }
+const configWaits = () => (S.configs && !S.configs.current && S.configs.configs.length && S.spec && (S.spec.links.length < 2 || S.spec.links.some((L) => !L.parts.length)) ? S.configs.configs[0] : null);   // (an unfinished robot, and a finished one saved for this STEP)
+async function useConfig(path) {
+  const r = await api("/api/config", { path });
+  newRobot(r.spec); S.configs = { ...(S.configs || { configs: [] }), current: r.config };
+  if (S.spec.reference) refCompare();
+  const c = r.config;
+  cue(`Loaded ${c.name}: ${c.links} links, ${c.joints.length} moving joints, ${c.kept} of ${c.parts} parts found. Export → Create URDF.`);
+  if (S.dlg) renderDialog();
+}
+function configBody() {
+  const C = S.configs; if (!C) { loadConfigs(); return [h("div", { class: "vw-hint" }, "looking…")]; }
+  const b = (o) => [o.engine === "solidcraft" ? "SolidCraft" : "own engine", o.detail && `${o.detail} visuals`, o.collision && `collision: ${o.collision}`, o.runner && o.runner !== "none" && o.runner].filter(Boolean).join(" · ");
+  return [
+    C.current ? h("div", { class: "mc-ok" }, `This robot was loaded from ${C.current.path.split("/").pop()}`, (C.current.lost || []).length ? h("div", { class: "mc-warn" }, `${C.current.lost.length} parts not found: ${C.current.lost.slice(0, 8).join(", ")}`) : null) : null,
+    grp("Found for this STEP", ...(C.configs.length ? C.configs.map((c) => h("div", { class: "cfg" },
+      row(h("b", { style: "flex: 1; min-width: 0" }, c.name), h("button", { class: "vw-btn small primary", title: c.path, onclick: () => useConfig(c.path) }, "Load")),
+      h("div", { class: "vw-hint" }, `${c.links} links · ${c.joints.length} moving joints (${c.joints.join(", ")}) · ${c.kept} of ${c.parts} parts here`),
+      h("div", { class: "vw-hint" }, `${b(c.build)}${c.reference ? ` · reference ${c.reference.split("/").pop()}` : ""} · ${c.where}`))) : [h("div", { class: "vw-hint" }, "None: no saved robot has this STEP's parts.")])),
+    grp("Another one", row(h("input", { type: "text", id: "cfgpath", placeholder: "/path/to/robot.json", style: "flex: 1" }),
+      h("button", { class: "vw-btn small", onclick: () => { const p = $("cfgpath").value.trim(); if (p) useConfig(p); } }, "Load"))),
+    h("div", { class: "vw-hint" }, "Everything the URDF is made from: links and their parts, joints, frames, limits, masses, the reference URDF and the builder's options. The robot now open is kept beside it (robot.before-….json) and replaced."),
+  ];
+}
 function refBody() {
   const c = S.refCmp, o = S.refWhat || (S.refWhat = { senses: true, facing: true, limits: true, frames: false, inertias: false, masses: false });
   const out = [referencePath()];
@@ -1146,6 +1192,9 @@ function refBody() {
           h("td", { class: r.length_mm && Math.abs(r.length_mm[0] - r.length_mm[1]) > 2 ? "mc-warn" : "" }, r.length_mm ? `${r.length_mm[0]} / ${r.length_mm[1]}` : "–"),
           h("td", { class: r.kg[1] > 0 && Math.abs(r.kg[0] / r.kg[1] - 1) > 0.15 ? "mc-warn" : "" }, `${fmt(r.kg[0], 3)} / ${fmt(r.kg[1], 3)}`),
           h("td", {}, `${lim(r.limits[0])} / ${lim(r.limits[1])}`), h("td", {}, `${r.effort[0] ?? "–"}/${r.velocity[0] ?? "–"} | ${r.effort[1] ?? "–"}/${r.velocity[1] ?? "–"}`))))),
+    grp("Take the reference's robot",
+      h("div", { class: "vw-hint" }, "Its links (a gripper's fingers too), joints, frames, limits, drives, inertias and colours, by its names; each part of the STEP goes to the link whose mesh it lies on. Replaces this robot's links and joints."),
+      row(h("button", { class: "vw-btn small primary", id: "reftake", disabled: !!S.taking, onclick: refTake }, S.taking ? "working…" : "Take the reference's robot"))),
     grp("Make it agree",
       ...[["senses", "joint senses: flip the joints that turn the other way (their limits with them)"], ["facing", "facing: turn the base's frame to face as the reference does"],
         ["limits", "limits, effort and speed: the reference's"], ["frames", "joint frames and points: the reference's (the URDF's joint origins and link lengths as its)"],
@@ -1155,8 +1204,26 @@ function refBody() {
         h("span", { class: "vw-hint" }, "Cancel on the dialog takes it back."))),
     ...(bad.length ? findingsList(c.findings) : [])];
 }
+function weighedTable(w) {   // the builder's own weighing against the inertials given
+  if (!w || !w.length) return null;
+  const pc = (x) => `${x > 0 ? "+" : ""}${fmt(x, 1)}`;
+  return grp("The builder's own weighing against them", h("table", { class: "vw-table" }, h("tr", {}, ...["link", "mass %", "centre mm", "inertia %"].map((t) => h("th", {}, t))),
+    ...w.map((x) => h("tr", {}, h("td", {}, x.link), h("td", {}, pc(x.mass_pct)), h("td", {}, fmt(x.com_mm, 1)), h("td", {}, x.inertia_pct.map(pc).join(" / "))))));
+}
+function correctedTable(w) {   // what the parts weigh, and the correction that makes the link the reference's
+  if (!w || !w.length) return null;
+  return grp("Parts and corrections", h("table", { class: "vw-table" }, h("tr", {}, ...["link", "parts kg", "correction kg", "link kg"].map((t) => h("th", {}, t))),
+    ...w.map((x) => h("tr", {}, h("td", {}, x.link), h("td", {}, fmt(x.parts_kg, 4)), h("td", {}, `${x.correction_kg > 0 ? "+" : ""}${fmt(x.correction_kg, 4)}`), h("td", {}, fmt(x.total_kg, 4))))));
+}
+async function refCalibrate() {   // the given inertials made corrections: the parts (and motors) count again
+  const r = await api("/api/reference", { op: "calibrate", path: S.spec.reference });
+  newRobot(r.spec); S.refCmp = r.compare; cue(`${r.links.length} links: the parts weighed, with a correction to the reference's. Another motor or part now changes its link.`); renderDialog();
+}
 function compareTable(c) {
   if (!c) return null;
+  if (c.same) return h("div", {}, h("div", { class: c.same.same ? "mc-ok" : "mc-warn" }, h("b", {}, c.same.same ? "✓ the same robot as the reference" : "⚠ not the reference's robot")),
+    h("div", { class: "vw-hint" }, `${c.same.links[0]} / ${c.same.links[1]} links · ${c.same.joints[0]} / ${c.same.joints[1]} joints, by name · largest differences: joint origin ${c.same.worst.origin_mm} mm, frame ${c.same.worst.turn_deg}°, limits ${c.same.worst.limits}, mass ${c.same.worst.mass_kg} kg, centre of mass ${c.same.worst.com_mm} mm, inertia ${c.same.worst.inertia_pct} %. The shapes are the STEP's.`),
+    c.same.diffs.length ? h("details", {}, h("summary", { class: "vw-hint" }, `${c.same.diffs.length} differences`), ...c.same.diffs.slice(0, 40).map((x) => h("div", { class: "vw-hint" }, x))) : null);
   const pct = (a, b) => (b > 0 ? `${a / b >= 1 ? "+" : ""}${Math.round(100 * (a / b - 1))} %` : "");
   return grp(`Against the reference · ${c.total_kg[0]} kg here, ${c.total_kg[1]} kg there (${pct(c.total_kg[0], c.total_kg[1])}) · turned ${c.yaw_deg}° to fit`,
     h("table", { class: "vw-table" }, h("thead", {}, h("tr", {}, ...["joint", "reference", "sense", "axes apart", "carries kg (here / there)"].map((t) => h("th", {}, t)))),
@@ -1192,10 +1259,19 @@ function urdfBody() {
       try { await api("/api/export", { ...o, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
     } }, "Create and validate")),
     h("div", { class: "vw-hint" }, `${ENGINE_NAME[o.engine] || o.engine} · ${o.detail} visuals · ${o.runner === "none" ? "no simulator" : o.runner}${S.spec.reference ? " · against the reference" : ""} · kept in robot.json`),
+    row(h("button", { class: "vw-btn small", onclick: () => openDialog("config") }, "Builder config…"),
+      h("span", { class: "vw-hint" }, S.configs && S.configs.current ? `from ${S.configs.current.path.split("/").pop()}` : "a robot saved before for this STEP")),
     ...dtabs("urdf", [
       ["build", "Engine", () => [grp("Engine", row(sel("engine", [["auto", "auto (own)"], ["own", "own (exact solids, seconds)"], ["solidcraft", "SolidCraft (exact solids, a minute)"]])),
       h("div", { class: "vw-hint" }, "Both give exact masses and inertias from the STEP's solids (they agree to 0.01 % on the reBot); the own engine takes seconds, SolidCraft a minute (it reads the STEP itself). " + (S.solidcraft ? "SolidCraft is installed." : "SolidCraft's command line is not installed (python tools/get_solidcraft.py --cli)."))), grp("Options", row(h("label", { class: "vw-switch", title: "each link's visual split by colour: a mesh and a <material> a colour" }, h("input", { type: "checkbox", checked: o.colors !== false, onchange: (e) => { o.colors = e.target.checked; } }), " colours in the URDF")),
       h("div", { class: "vw-hint" }, colourSummary()))]],
+      S.spec.links.some((L) => L.inertial) ? ["inertia", "Inertia", () => [grp("Masses and inertias", row(sel("inertia", [["given", "the reference's, as given"], ["parts", "the builder's own: the parts weighed"]])),
+        h("div", { class: "vw-hint" }, `${S.spec.links.filter((L) => L.inertial).length} links have an inertial given by the reference. Given: written as it is. Own: from the parts' shapes, materials, fills and the links' typed masses (Evaluate → Mass Properties).`)),
+        row(h("button", { class: "vw-btn small primary", id: "calib", onclick: refCalibrate }, "Weigh the parts, corrected to the reference")),
+        h("div", { class: "vw-hint" }, "The same masses and inertias, but live: each link is what its parts and motors weigh plus a fixed correction, so another motor or part changes it."),
+        weighedTable(S.job && S.job.result && S.job.result.weighed)]]
+      : S.spec.links.some((L) => L.correction) ? ["inertia", "Inertia", () => [h("div", { class: "vw-hint" }, "Each link: what its parts and motors weigh (their materials, fills and datasheet masses) plus a correction to the reference's mass, centre and inertia. Another motor or part changes its link; clear a correction in the link's Mass tab."),
+        correctedTable(S.job && S.job.result && S.job.result.corrected)]] : null,
       ["simplify", "Simplify", () => [simplifyOptions(o, true)]],
       ["sim", "Simulation", () => [driveOptions(o)]],
       ["ref", "Reference", () => [referencePath()]],
@@ -1489,7 +1565,7 @@ function shell() {
   for (const b of document.querySelectorAll("#rbtabs button")) b.addEventListener("click", () => rbTab(b.dataset.rb));
   rbTab(localStorage.getItem("mc-rb") || "assembly");
   const cmd = {
-    open: () => openDialog("open"), edit: () => openDialog("edit"), explode: () => openDialog("explode"),
+    config: () => { S.configs = null; openDialog("config"); }, open: () => openDialog("open"), edit: () => openDialog("edit"), explode: () => openDialog("explode"),
     fromsubs: linksFromSubs, autojoints: jointsFromAxes, newlink: () => newLink(S.sel),
     editlink: () => openDialog("link", S.openLink), editjoint: () => openDialog("joint", S.openLink),
     axpick: () => axPickOn(!S.axPick),

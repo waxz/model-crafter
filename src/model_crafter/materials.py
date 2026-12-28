@@ -2,6 +2,7 @@
 
 MATERIALS = {
     "aluminium 6061-T6": dict(E=68.9e9, nu=0.33, rho=2700.0, yield_=276e6),
+    "aluminium 5052-H32": dict(E=70.3e9, nu=0.33, rho=2680.0, yield_=193e6),
     "aluminium 7075-T6": dict(E=71.7e9, nu=0.33, rho=2810.0, yield_=503e6),
     "aluminium A356-T6 (cast)": dict(E=72.4e9, nu=0.33, rho=2670.0, yield_=165e6),
     "steel S355": dict(E=210e9, nu=0.30, rho=7850.0, yield_=355e6),
