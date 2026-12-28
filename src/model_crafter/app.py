@@ -40,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -256,7 +257,7 @@ class Crafter:
     def _edit(self, ops: list) -> None:
         """The edit in a process of its own (OpenCascade can fail hard on a bad shape): the next STEP version, then opened."""
         m, t0 = self.model, time.time()
-        tell = lambda s, state="running": self.ui.publish("edit", {"state": state, "log": s, "elapsed": round(time.time() - t0, 1)})   # noqa: E731
+        tell = lambda s, state="running", **k: self.ui.publish("edit", {**k, "state": state, "log": s, "elapsed": round(time.time() - t0, 1)})   # noqa: E731
         try:
             if any("path" not in q for q in m.parts):
                 raise RuntimeError("the parts have no placements: open the file again (it is read once more)")
@@ -291,12 +292,12 @@ class Crafter:
             p.wait()
             if not res or res.get("error"):
                 raise RuntimeError((res or {}).get("error") or f"the edit stopped (exit {p.returncode})")
-            m.save_spec_after_edit(res.get("deleted") or [], res.get("moved") or {})
+            said = m.save_spec_after_edit(res.get("deleted") or [], res.get("moved") or {}, res.get("replaced") or [])
             summary = "; ".join(x for x in [f"{len(res['deleted'])} deleted" if res.get("deleted") else "", f"{len(res['moved'])} moved" if res.get("moved") else "",
                                              f"{len(res['replaced'])} replaced" if res.get("replaced") else "", f"{len(res['inserted'])} inserted" if res.get("inserted") else ""] if x)
-            hist.append({"before": str(m.step), "after": str(dest), "robot": str(snap), "ops": ops, "summary": summary, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+            hist.append({"before": str(m.step), "after": str(dest), "robot": str(snap), "ops": ops, "summary": summary, "robot_said": said, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
             (steps / "edits.json").write_text(json.dumps(hist, indent=1), encoding="utf-8")
-            tell(f"{summary or 'edited'} in {res.get('seconds')} s: opening the new version", "done")
+            tell(f"{summary or 'edited'} in {res.get('seconds')} s: opening the new version", "done", robot=said)
             self.editing = False
             self.open_step(dest)
         except Exception as e:  # noqa: BLE001
@@ -992,7 +993,10 @@ class Crafter:
         def from_subs(b):
             self._need()
             with self.lock:
-                self.model.spec["links"] = links_from_subs(self.model, bool(b.get("skip_small", True)))
+                try:
+                    self.model.spec["links"] = links_from_subs(self.model, bool(b.get("skip_small", True)))
+                except ValueError as e:
+                    raise E(str(e)) from None
                 self.model.save_spec()
             self.draw_tint()
             self.draw_arrows()
@@ -1132,6 +1136,7 @@ class Crafter:
                 if not stt["ok"]:
                     raise E(stt["why"])
             self.job = {"state": "running", "t0": time.time(), "log": []}
+            log = self.job["log"]
 
             def run():
                 try:
@@ -1142,7 +1147,14 @@ class Crafter:
                                   log=lambda s: (self.job["log"].append(s), self.ui.publish("job", {"state": "running", "log": s, "elapsed": time.time() - self.job["t0"]})))
                     self.job = {"state": "done", "result": r}
                 except Exception as e:  # noqa: BLE001
-                    self.job = {"state": "failed", "error": str(e)}
+                    tb = traceback.extract_tb(e.__traceback__)[-1]   # (where it stopped, and what it had done: kept with the error)
+                    self.job = {"state": "failed", "error": str(e) or type(e).__name__, "log": log, "elapsed": round(time.time() - self.job["t0"], 1),
+                                "where": f"{type(e).__name__} in {Path(tb.filename).name}:{tb.lineno} ({tb.name})"}
+                    try:
+                        (self.model.out / "export-failed.log").write_text("\n".join([time.strftime("%Y-%m-%d %H:%M:%S"), *log, "", traceback.format_exc()]), encoding="utf-8")
+                        self.job["file"] = str(self.model.out / "export-failed.log")
+                    except OSError:
+                        pass
                 self.ui.publish("job", self.job)
 
             threading.Thread(target=run, daemon=True).start()

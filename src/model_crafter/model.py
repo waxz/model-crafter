@@ -386,11 +386,37 @@ class Model:
         tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
         tmp.replace(self.spec_file)
 
-    def save_spec_after_edit(self, deleted: list[int], moved: dict) -> None:
+    def save_spec_after_edit(self, deleted: list[int], moved: dict, replaced=()) -> list[str]:
         """Before an edited file is opened: the deleted parts out of their links, and the robot's record of the parts written with
         the moved ones where the edit put them (their meshes moved by the edit's matrices: exact boxes), still marked as of this
-        file: the edited file's parts are then found again by name, volume and place."""
-        gone = set(int(i) for i in deleted)
+        file: the edited file's parts are then found again by name, volume and place. A link whose parts all moved by one matrix
+        moved: its joint, inertia, correction, frame and the tool point on it go along. -> what was changed, and what needs a look."""
+        from model_crafter.frames import chain_end
+
+        gone, said = set(int(i) for i in deleted), []
+        mats = {int(k): np.asarray(M, float) for k, M in moved.items()}
+        touched = gone | set(mats) | {int(i) for i in replaced}
+        tip = self.spec.get("tip") or {}
+        end = tip.get("link") or chain_end(self.spec)
+        for L in self.spec["links"]:
+            left = [i for i in L["parts"] if i not in gone]
+            Ms = [mats[i] for i in left if i in mats]
+            if left and len(Ms) == len(left) and all(np.allclose(M, Ms[0], atol=1e-6) for M in Ms):
+                was = dict(L.get("joint") or {})
+                move_link(L, Ms[0])
+                if not L.get("parent"):   # (the base: the robot's own frame with it)
+                    self.spec["origin_mm"] = [round(float(x), 6) for x in Ms[0][:3, :3] @ np.asarray(self.spec.get("origin_mm") or [0, 0, 0], float) + Ms[0][:3, 3]]
+                if L["name"] == end and tip:
+                    if tip.get("point_mm"):
+                        tip["point_mm"] = [round(float(x), 6) for x in Ms[0][:3, :3] @ np.asarray(tip["point_mm"], float) + Ms[0][:3, 3]]
+                    tip["frame"] = _turn_frame(tip.get("frame"), Ms[0][:3, :3], was)
+                said.append(f"{L['name']} moved with its joint" if L.get("parent") else f"{L['name']} moved")
+                if len(left) == len(L["parts"]) and not any(int(i) in replaced for i in left):
+                    continue
+            elif Ms:
+                said.append(f"{L['name']}: {len(Ms)} of its {len(left)} parts moved, its joint stays: check it")
+            if L.get("inertial") and any(i in touched for i in L["parts"]):
+                said.append(f"{L['name']}: its given inertia does not know its parts changed: weigh them (Create URDF → Inertia)")
         for L in self.spec["links"]:
             L["parts"] = [i for i in L["parts"] if i not in gone]
         used = {i for L in self.spec["links"] for i in L["parts"]}
@@ -410,6 +436,7 @@ class Model:
         tmp = self.spec_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
         tmp.replace(self.spec_file)
+        return said
 
     def link_volume_cm3(self, L: dict) -> float:
         return sum((self.part(i) or {}).get("vol_cm3", 0.0) for i in L["parts"])
@@ -444,12 +471,12 @@ def links_from_subs(model: Model, skip_small: bool = True) -> list[dict]:
     """One link a sub-assembly, in the file's order, each on the one before (an arm's chain); the base: a sub-assembly called so,
     else the first. The parts loose at the top level stay in no link."""
     subs, depth = [], shared_depth(model.parts)
+    if all(sub_of(p.get("group", ""), depth) == "(top)" for p in model.parts):
+        return links_from_parts(model)
     for p in model.parts:
         s = sub_of(p.get("group", ""), depth)
         if s != "(top)" and s not in subs:
             subs.append(s)
-    if not subs:
-        raise ValueError("the file has no sub-assemblies: put the parts into links by hand")
     bi = next((i for i, s in enumerate(subs) if re.search("base", s, re.I)), 0)
     rest = [s for i, s in enumerate(subs) if i != bi]
     num = lambda s: int(re.search(r"\d+", s).group()) if re.search(r"\d+", s) else None   # noqa: E731
@@ -462,6 +489,35 @@ def links_from_subs(model: Model, skip_small: bool = True) -> list[dict]:
         used.add(n)
         L = new_link(k, n)
         L["parts"] = [p["id"] for p in model.parts if sub_of(p.get("group", ""), depth) == s and (not skip_small or p.get("kind") != "small")]
+        if k:
+            L["parent"] = links[-1]["name"]
+        links.append(L)
+    return links
+
+
+NOT_A_PART = re.compile(r"work(ing)?[\W_]*(space|range|area|envelope)|\benvelope|reach[\W_]*(zone|envelope)", re.I)   # a maker's drawn reach, not a body
+
+
+def links_from_parts(model: Model) -> list[dict]:
+    """One link a part, for a flat file (no sub-assemblies: a maker's arm, each link one body): the base by its name, the others by the
+    numbers in their names once what all names share is off (…_00_Link01_CAD: 1). A drawn working space stays in no link."""
+    parts = [p for p in model.parts if p.get("kind") != "small" and not NOT_A_PART.search(p["name"])]
+    if not 2 <= len(parts) <= 30:
+        raise ValueError(f"the file has no sub-assemblies and {len(parts)} structural parts: put them into links by hand (select parts, New Link)")
+    pre = os.path.commonprefix([p["name"] for p in parts])
+    pre = re.match(r"(.*[\W_])?", pre, re.S).group()   # (whole words only: Link01, Link02 share no word)
+    short = {p["id"]: p["name"][len(pre):] or p["name"] for p in parts}
+    num = lambda p: int(m.group()) if (m := re.search(r"\d+", short[p["id"]])) else None   # noqa: E731
+    base = next((p for p in parts if re.search("base", short[p["id"]], re.I)), None) or min(parts, key=lambda p: (num(p) is None, num(p) or 0))
+    rest = [p for p in parts if p is not base]
+    links, used = [], set()
+    for k, p in enumerate([base] + sorted(rest, key=lambda p: (num(p) is None, num(p) or 0))):
+        n = "base" if k == 0 else clean_name(short[p["id"]].lower())
+        while n in used or (k and n == "base"):
+            n += "_"
+        used.add(n)
+        L = new_link(k, n)
+        L["parts"] = [p["id"]]
         if k:
             L["parent"] = links[-1]["name"]
         links.append(L)
@@ -496,6 +552,42 @@ def auto_joints(model: Model, axes: list[dict]) -> list[str]:
         L["joint"]["origin_mm"] = [float(x) for x in a["origin_mm"]]
         said.append(f"{L['joint']['name']}: Ø {a['diameters_mm'][-1]} mm along {a['along'] or a['axis']} through {a['origin_mm']}")
     return said
+
+
+def move_link(L: dict, M) -> None:
+    """A link carried by the rigid move M (4x4, mm: all its parts moved by it): its joint's axis and point, its given inertial, its
+    correction and its frame go along. (Its children stay where they are, unless they are moved too.)"""
+    from model_crafter import calibrate
+
+    M = np.asarray(M, float)
+    R = M[:3, :3]
+    at = lambda p: [round(float(x), 6) for x in R @ np.asarray(p, float) + M[:3, 3]]   # noqa: E731
+    L["frame"] = _turn_frame(L.get("frame"), R, L.get("joint"))
+    if L.get("parent") and L.get("joint"):
+        J = L["joint"]
+        J["axis"], J["origin_mm"] = _turn(R, J.get("axis") or [0, 0, 1]), at(J.get("origin_mm") or [0, 0, 0])
+    if L.get("inertial"):
+        g = L["inertial"]
+        L["inertial"] = {**g, "com_mm": at(g["com_mm"]), "I": [[float(x) for x in r] for r in R @ np.asarray(g["I"], float) @ R.T]}
+    if L.get("correction"):
+        L["correction"] = calibrate.turned(L["correction"], M)
+
+
+def _turn(R, v) -> list[float]:
+    """A direction turned; one the turn leaves as it is keeps its digits."""
+    w = np.asarray(R, float) @ np.asarray(v, float)
+    return [float(x) for x in v] if np.allclose(w, v, atol=1e-12) else [round(float(x), 12) for x in w]
+
+
+def _turn_frame(f, R, joint=None):
+    """A frame turned with its link (one along the joint follows the joint by itself; none: parallel to the robot's own). `joint`: as
+    it was before the turn."""
+    if not f or np.allclose(R, np.eye(3), atol=1e-12):
+        return f
+    from model_crafter.frames import frame_matrix
+
+    F, along = frame_matrix(f, joint), lambda v: isinstance(v, str) and v.endswith("joint")   # noqa: E731
+    return {k: f[k] if along(f.get(k)) else _turn(R, F[:, c]) for k, c in (("z", 2), ("x", 0))}
 
 
 def remap_parts(refs: dict[int, dict], parts: list[dict]) -> tuple[dict[int, list[int]], list[int]]:

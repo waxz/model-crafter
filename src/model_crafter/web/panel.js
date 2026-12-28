@@ -55,10 +55,16 @@ async function load() {
   if (st.job && (st.job.state === "done" || st.job.state === "failed")) S.job = st.job;
   if (S.job && S.job.state === "done" && !S.jobSig) S.jobSig = specSig();   // (an export from before this page: taken as current)
   vw.api("/api/edits").then((r) => { S.nedits = (r.edits || []).length; renderFlow(); }).catch(() => {});
-  renderTree(); renderRobotNav(); loadAxes(); loadColours(); status(); loadConfigs();
+  S.axesIn = false; S.review = null;   // (the joints are not judged before the bores are found)
+  renderTree(); renderRobotNav(); const axes = loadAxes(); loadColours(); status(); loadConfigs();
   if (S.dlg) renderDialog();
+  cue("Finding the parts' bores and checking the robot…");
+  try { await axes; await reviewNow(); } catch (e) { /* the workflow bar shows what is known */ }
+  const said = S.robotSaid; S.robotSaid = null;
+  if (said && said.length) { const lost = st.report ? st.report.lost.length : 0; cue(`${lost ? `⚠ ${lost} of the robot's parts not found after the edit · ` : ""}The edit: ${said.join(" · ")}`); return; }
+  if (!S.loaded || S.dlg) return;
   const nx = S.next;
-  cue(nx ? `Next: ${nx.t} — ${nx.hint || nx.d}. (The workflow bar: a click on a step opens what it needs.)` : "The robot is built and checked: open it in robot-studio.");
+  cue(nx ? `Next: ${nx.t} — ${String(nx.hint || nx.d).replace(/\.$/, "")}. (The workflow bar: a click on a step opens what it needs.)` : "The robot is built and checked: open it in robot-studio.");
 }
 function number() {
   const seen = new Map();
@@ -425,7 +431,7 @@ function linkMenu(e, k) {
 // ---- the axes (reference geometry): listed under the parts they go through, in the Assembly navigator
 async function loadAxes() {
   const r = await api("/api/axes", { min_d_mm: +$("mind").value || 0, small: $("axsmall").checked });
-  S.axes = r.axes; S.axActive = []; $("naxes").textContent = `${S.axes.length} ⌀`;
+  S.axes = r.axes; S.axesIn = true; S.axActive = []; $("naxes").textContent = `${S.axes.length} ⌀`;
   axIndex(); renderFlow(); renderRobotNav(); renderTree(); reviewSoon(200);
 }
 function axIndex() {   // each part's axes (those the filter lets through): shared ones first, then the larger
@@ -563,6 +569,7 @@ function measure() {
 function jointCheck(L) {   // a joint's state: on a detected axis (the bore it turns in), its limits set
   const J = L.joint;
   if (!J || J.type === "fixed") return { ok: true, why: "fixed" };
+  if (!S.axesIn) return { ok: true, why: "looking for its bore…" };
   const on = S.axes.some((a) => onLine(a, J.axis, J.origin_mm));
   const lim = J.type === "revolute" && Math.abs(J.lower + 180) < 1e-6 && Math.abs(J.upper - 180) < 1e-6;
   if (!on && J.type === "prismatic") return { ok: true, why: "a slide: on no bore, which it need not be" };
@@ -585,8 +592,8 @@ function flowSteps() {
       d: links.length < 2 ? "make the robot's links" : empty.length ? `${empty.map((L) => L.name).join(", ")} without parts` : loose.length ? `${links.length} links · ${loose.length} parts in none` : `${links.length} links`,
       go: () => { if (links.length < 2) { ribbon("robot"); cue("Robot → Links from Sub-assemblies makes a first robot (a link a sub-assembly), or select parts and New Link."); } else if (empty.length) openDialog("link", links.indexOf(empty[0])); else { nav("robot"); if (loose.length) { select(loose.map((p) => p.id)); cue(`${loose.length} structural parts in no link are selected: add them to a link (right click → Add to …), or leave them out.`); } } },
       hint: links.length < 2 ? "Robot → Links from Sub-assemblies makes a first robot." : "" },
-    { k: "joints", n: 4, t: "Joints", st: !robotOk ? "todo" : !joints.length ? "todo" : worst(findingsOf("joints").filter((f) => f.level === "fail")) || (bad.length ? "warn" : worst(findingsOf("joints")) || "done"),
-      d: !joints.length ? "place the joints" : bad.length ? `${bad.length} of ${joints.length} not on a bore` : (() => { const f = findingsOf("joints").find((x) => x.level !== "info"); return f ? f.title : soft.length ? `${joints.length} joints placed · ${soft.length} default limits` : `${joints.length} joints placed`; })(),
+    { k: "joints", n: 4, t: "Joints", st: !robotOk ? "todo" : !joints.length ? "todo" : !S.axesIn ? "run" : worst(findingsOf("joints").filter((f) => f.level === "fail")) || (bad.length ? "warn" : worst(findingsOf("joints")) || "done"),
+      d: !joints.length ? "place the joints" : !S.axesIn ? "finding the bores…" : bad.length ? `${bad.length} of ${joints.length} not on a bore` : (() => { const f = findingsOf("joints").find((x) => x.level !== "info"); return f ? f.title : soft.length ? `${joints.length} joints placed · ${soft.length} default limits` : `${joints.length} joints placed`; })(),
       go: () => { const f = findingsOf("joints").find((x) => x.level !== "info"); if (f && !bad.length) { openReview("joints"); return; } if (bad.length) openDialog("joint", links.indexOf(bad[0])); else if (!joints.length) { ribbon("robot"); cue("Robot → Joints from Axes puts each joint on the bore its link and parent share."); } else if (soft.length) openDialog("joint", links.indexOf(soft[0])); else nav("robot"); },
       hint: bad.length ? `Joint ${bad[0].joint.name}: ${jointCheck(bad[0]).why}. Robot → Joints from Axes, or edit it.` : "" },
     { k: "frames", n: 5, t: "Frames · tip", st: !robotOk ? "todo" : worst(findingsOf("frames")) || "done",
@@ -604,7 +611,7 @@ function flowSteps() {
       go: () => { if (current) { openDialog("urdf"); cue(`In robot-studio: python -m worldstudio ${j.result.project.replace(/\/project\.yaml$/, "")} — or Motion → Joint Panel here.`); } else if (joints.length) openDialog("joints"); else openDialog("urdf"); }, hint: "" },
   ];
 }
-const specSig = () => JSON.stringify(S.spec ? [S.spec.links.map((L) => [L.name, L.parent, [...L.parts].sort((a, b) => a - b), L.material, L.mass_kg || null, L.joint, L.frame || null, L.color || null]),
+const specSig = () => JSON.stringify(S.spec ? [S.spec.links.map((L) => [L.name, L.parent, [...L.parts].sort((a, b) => a - b), L.material, L.mass_kg || null, L.joint, L.frame || null, L.color || null, L.inertial || null, L.correction || null]),
   S.spec.tip || null, S.spec.part_mass || {}, S.spec.colors || {}, S.spec.origin_mm || null] : null);   // (what the URDF is made of: links, joints, frames, tip, masses, colours)
 function renderFlow() {
   const el = $("flow"); if (!el) return;
@@ -614,6 +621,7 @@ function renderFlow() {
       h("span", { class: "flow-n" }, x.st === "done" ? "✓" : x.st === "warn" || x.st === "bad" ? "!" : x.n),
       h("span", { class: "flow-t" }, h("b", {}, x.t), h("span", { class: "flow-d" }, x.d)))]));
   S.next = next;
+  const on = el.querySelector(".flow-step.next"); if (on && el.scrollWidth > el.clientWidth) el.scrollLeft = on.offsetLeft - el.clientWidth / 2;   // (never out of sight)
 }
 function ribbon(t) { const b = document.querySelector(`#rbtabs [data-rb="${t}"]`); if (b) b.click(); }
 
@@ -653,9 +661,10 @@ function removeLink(k) {
   saveSpec(true);
 }
 async function linksFromSubs() {
-  if (S.spec.links.some((L) => L.parts.length) && !confirm("Replace the robot's links with one a sub-assembly?")) return;
+  if (S.spec.links.some((L) => L.parts.length) && !confirm("Replace the robot's links with one a sub-assembly (a file with none: one a part)?")) return;
   const r = await api("/api/links_from_subs", { skip_small: true }); S.spec = r.spec; S.openLink = 1; nav("robot"); renderTree(); status();
-  cue("A link a sub-assembly, each on the one before: check the chain in the Robot navigator, then Robot → Joints from Axes.");
+  const flat = S.spec.links.every((L) => L.parts.length === 1);
+  cue(`A link a ${flat ? "part (the file has no sub-assemblies)" : "sub-assembly"}, each on the one before: check the chain in the Robot navigator, then Robot → Joints from Axes.`);
 }
 async function jointsFromAxes() {
   const r = await api("/api/auto_joints", { min_d_mm: +$("mind").value || 4 }); S.spec = r.spec; nav("robot"); arrowsSync();
@@ -1083,7 +1092,7 @@ function motorsBody() {
 // ---- Check Robot: the findings by step, each with its fix
 const STEP_NAMES = { links: "Links", joints: "Joints", frames: "Frames · tip", mass: "Mass", reference: "Reference", urdf: "URDF" };
 const LEVEL = { fail: ["✗", "mc-bad", "wrong"], warn: ["⚠", "mc-warn", "most likely wrong"], info: ["ⓘ", "vw-hint", "worth a look"] };
-function openReview(step) { S.reviewStep = step || null; S.dtab = S.dtab || {}; S.dtab.review = step === "reference" ? "ref" : "find"; openDialog("review"); reviewNow(); if (step === "reference") refCompare(); }
+function openReview(step) { S.reviewStep = step || null; S.dtab = S.dtab || {}; S.dtab.review = step === "reference" ? "ref" : "find"; openDialog("review"); reviewNow(); if (S.spec.reference) refCompare(); }
 function fixFinding(f) {
   const x = f.fix || {}, idx = (n) => S.spec.links.findIndex((L) => L.name === n);
   const byJoint = (n) => S.spec.links.findIndex((L) => L.joint && L.joint.name === n);
@@ -1121,8 +1130,14 @@ function reviewBody() {
     ...dtabs("review", [
       ["find", "Findings", () => [h("div", { class: "vw-hint" }, "✗ wrong: a simulator would be fed nonsense · ⚠ most likely wrong · ⓘ worth a look."), ...findingsList(fs.filter((f) => f.step !== "reference"), S.reviewStep)]],
       ["motors", "Motors", () => motorsBody()],
-      ["ref", S.spec.reference ? (S.refCmp && S.refCmp.agree ? "Reference ✓" : "Reference ⚠") : "Reference", () => refBody()],
+      ["ref", S.spec.reference ? (S.refErr ? "Reference ⚠" : !S.refCmp ? "Reference …" : S.refCmp.agree ? "Reference ✓" : "Reference ⚠") : "Reference", () => refBody()],
     ])];
+}
+function failedJob(j) {   // an export that stopped: the error, where, and what it had done before
+  return h("div", {}, h("div", { class: "mc-bad" }, `✗ ${j.error}`),
+    j.where ? h("div", { class: "vw-hint" }, `${j.where} · after ${fmt(j.elapsed || 0, 1)} s`) : null,
+    Array.isArray(j.log) && j.log.length ? h("ol", { class: "vw-hint" }, ...j.log.slice(-12).map((x) => h("li", {}, x))) : null,
+    j.file ? h("div", { class: "vw-hint" }, "The whole log: ", h("code", {}, j.file)) : null);
 }
 // ---- the reference URDF: compared with the robot's definition all along, and the robot made to agree with it
 async function refCompare() {
@@ -1237,7 +1252,7 @@ function urdfBody() {
   const sel = (key, opts) => h("select", { onchange: (e) => { o[key] = e.target.value; } }, ...opts.map(([v, t]) => h("option", { value: v, selected: o[key] === v }, t)));
   const res = [];
   if (j && j.state === "running") res.push(h("div", { class: "vw-hint" }, `${fmt(j.elapsed || 0, 0)} s · ${j.log || "working…"}`));
-  else if (j && j.state === "failed") res.push(h("div", { class: "mc-bad" }, j.error));
+  else if (j && j.state === "failed") res.push(failedJob(j));
   else if (j && j.state === "done") {
     const r = j.result, v = r.validation;
     res.push(h("div", { class: v.ok ? "mc-ok" : "mc-bad" }, h("b", {}, v.ok ? "✓ every check passed" : "✗ some checks failed")),
@@ -1338,7 +1353,7 @@ function studioBody() {
       try { await api("/api/export", { ...o, studio: S.studioFolder, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
     } }, "Create the URDF and write the project")),
     j && j.state === "running" ? h("div", { class: "vw-hint" }, `${fmt(j.elapsed || 0, 0)} s · ${j.log || "working…"}`) : null,
-    j && j.state === "failed" ? h("div", { class: "mc-bad" }, j.error) : null,
+    j && j.state === "failed" ? failedJob(j) : null,
     ...dtabs("studio", [
       ["where", "Where", () => [grp("Where", row(h("label", { class: "k" }, "examples /"), h("input", { type: "text", value: S.studioFolder, style: "flex: 1", onchange: (e) => { S.studioFolder = e.target.value.trim(); o.studio = S.studioFolder; S.studioChk = null; renderDialog(); } })),
       chk && !chk.pending ? h("div", { class: chk.ok ? "vw-hint" : "mc-bad" }, chk.ok ? `${chk.path}${chk.exists ? " (written by model-crafter before: replaced)" : " (new)"}` : chk.why) : h("div", { class: "vw-hint" }, "checking…"),
@@ -1471,13 +1486,13 @@ function simSend(name, v) {   // (the newest target once the last one is taken)
 const jfmt = (j, v) => (v == null ? "–" : `${fmt(v, j.unit === "mm" ? 1 : 1)}${j.unit === "mm" ? " mm" : "°"}`);
 function jointRow(j) {   // one joint: its name, a slider and a number for its target, where it is, its load against its effort
   const lo = j.lo == null ? -180 : j.lo, hi = j.hi == null ? 180 : j.hi, k = S.spec.links.findIndex((L) => L.name === j.link);
-  const send = (v) => simSend(j.name, +v);
+  const send = (v) => simSend(j.name, +v), off = !!j.follows;   // (one that mimics another moves with it)
   return h("div", { class: "jp-row", title: `${j.name} moves ${j.link}: ${jfmt(j, lo)} to ${jfmt(j, hi)}` },
-    h("span", { class: "jn", style: `color:${rgb(k)}`, onclick: () => goLink(k), title: "its link in the Robot navigator" }, j.name),
-    h("input", { type: "range", min: lo, max: hi, step: (hi - lo) / 1000 || 0.1, value: j.target, "data-jr": j.name,
+    h("span", { class: "jn", style: `color:${rgb(k)}`, onclick: () => goLink(k), title: `its link in the Robot navigator${off ? ` · follows ${j.follows}` : ""}` }, j.name),
+    h("input", { type: "range", min: lo, max: hi, step: (hi - lo) / 1000 || 0.1, value: j.target, "data-jr": j.name, disabled: off,
       oninput: (e) => { S.dragging = j.name; if (S.follow !== false) send(e.target.value); const n = document.querySelector(`[data-jn="${j.name}"]`); if (n) n.value = (+e.target.value).toFixed(1); },
       onchange: (e) => { S.dragging = null; send(e.target.value); } }),
-    h("input", { type: "number", step: j.unit === "mm" ? "1" : "5", min: lo, max: hi, value: (+j.target).toFixed(1), "data-jn": j.name, title: `target (${j.unit})`, onchange: (e) => send(e.target.value) }),
+    h("input", { type: "number", step: j.unit === "mm" ? "1" : "5", min: lo, max: hi, value: (+j.target).toFixed(1), "data-jn": j.name, disabled: off, title: off ? `follows ${j.follows}` : `target (${j.unit})`, onchange: (e) => send(e.target.value) }),
     h("span", { class: "jq", "data-jq": j.name, title: "where it is now" }, jfmt(j, j.q)),
     loadView(h("div", { class: "jp-load", "data-jl": j.name }, h("span", {}, "load"), h("span", { class: "lb" }, h("span", {})), h("span", { class: "lt" }, "")), j));
 }
@@ -1556,6 +1571,7 @@ function shell() {
   document.body.append($("cue"));
   const hud = $("hud"), viewEl = document.getElementById("vw-view");
   viewEl.append(hud); hud.hidden = false;
+  new ResizeObserver(() => viewEl.style.setProperty("--hud-h", `${hud.offsetHeight}px`)).observe(hud);   // (a narrow view: the toolbar in rows, the bars under it lower)
   for (const b of document.querySelectorAll(".rb-big[data-icon]")) b.prepend(icon(b.dataset.icon));
   const rbTab = (t) => {
     for (const b of document.querySelectorAll("#rbtabs button")) b.classList.toggle("on", b.dataset.rb === t);
@@ -1628,8 +1644,8 @@ document.addEventListener("DOMContentLoaded", () => {
   $("upfile").addEventListener("change", (e) => uploadStep(e.target.files[0]));
   vw.on("status", (d) => say(d.text, d.loaded ? "ok" : ""));
   vw.on("reloading", (d) => { S.loaded = false; say(`opening ${d.file}…`); cue(`Opening ${d.file}: reading and meshing (a few minutes for a new file).`); });
-  vw.on("loaded", async (d) => { S.upsay = ""; S.urdfOpts = null; S.studioFolder = null; S.refCmp = null; if (d.report) S.report = { ...d.report, file: d.file }; await load(); if (d.report && S.dlg) renderDialog(); else if (d.report) cue(`Opened ${d.file}: ${d.report.kept} of the robot's parts carried over, ${d.report.lost.length} not found.`); });
-  vw.on("edit", (d) => { S.editSay = d.log; S.editing = d.state === "running"; cue(d.log); if (S.dlg) renderDialog(); });
+  vw.on("loaded", async (d) => { S.upsay = ""; S.urdfOpts = null; S.studioFolder = null; S.refCmp = null; if (d.report) S.report = { ...d.report, file: d.file }; const edited = S.robotSaid && S.robotSaid.length; await load(); if (d.report && S.dlg) renderDialog(); else if (d.report && !edited) cue(`Opened ${d.file}: ${d.report.kept} of the robot's parts carried over, ${d.report.lost.length} not found.`); });
+  vw.on("edit", (d) => { S.editSay = d.log; S.editing = d.state === "running"; if (d.robot) S.robotSaid = d.robot; cue(d.log); if (S.dlg) renderDialog(); });
   vw.on("view", (d) => { const was = S.sel.join(","); viewSync(d); if (S.sel.join(",") !== was) { renderAll(); if (S.sel.length === 1) reveal(S.sel[0]); } });
   vw.on("axis_picked", axisPicked);
   vw.on("colors", () => loadColours());

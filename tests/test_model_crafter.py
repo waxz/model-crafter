@@ -174,6 +174,18 @@ def test_assembly_edits_delete_and_move_on_the_step_itself(tmp_path):
     assert set(again) == {"BASE", "ARMBOX"}                                   # the shaft gone, no loose copy of it left
     assert abs(again["ARMBOX"]["bbox_mm"][0] - (-15 + 10)) < 0.2              # moved 10 mm along x
     assert abs(again["BASE"]["bbox_mm"][0] - (-50)) < 0.2                     # the base where it was
+    # a whole sub-assembly moved and nothing else: written where it was put (OpenCascade does not see that change by itself)
+    job["ops"] = [{"op": "move", "ids": [ids["ARMBOX"], ids["SHAFT"]], "translate": [-20, 0, 0], "rotate": {"axis": [0, 0, 1], "point": [0, 0, 0], "deg": 180}}]
+    res = ae.edit(str(step), str(tmp_path / "sub.step"), job, log=lambda s: None)
+    again = {p["name"]: p for p in scan_ocp(tmp_path / "sub.step", tmp_path / "scan3", log=lambda s: None)["parts"]}
+    assert set(again) == {"BASE", "ARMBOX", "SHAFT"} and set(res["moved"]) == {str(ids["ARMBOX"]), str(ids["SHAFT"])}
+    assert abs(again["ARMBOX"]["bbox_mm"][0] - (-205)) < 0.2 and abs(again["SHAFT"]["bbox_mm"][0] - (-28)) < 0.2
+    assert again["ARMBOX"]["group"] == "TOP / LINK" and abs(again["BASE"]["bbox_mm"][0] - (-50)) < 0.2
+    # a part inside a sub-assembly placed twice is the same part in both: refused, not moved in the other copy as well
+    twice = {"parts": {**job["parts"], "90": [job["parts"][str(ids["BASE"])][0], "0:1:1:1:9", *job["parts"][str(ids["ARMBOX"])][2:]]},
+             "ops": [{"op": "move", "ids": [ids["ARMBOX"]], "translate": [1, 0, 0]}]}
+    with pytest.raises(RuntimeError, match="placed 2 times"):
+        ae.edit(str(step), str(tmp_path / "no.step"), twice, log=lambda s: None)
 
 
 def test_joint_sim_motion_and_loads():
@@ -660,3 +672,86 @@ def test_the_rebots_config_is_whole():
     assert all(L["correction"] and not L.get("inertial") and not L.get("mass_kg") for L in s["links"])
     assert {str(i) for L in s["links"] for i in L["parts"]} == set(s["refs"]) and len(s["refs"]) == 326
     assert "/home/" not in f.read_text(encoding="utf-8") and s["build"]["collision"] == "hull"
+
+
+def test_an_edit_that_moves_a_link_takes_its_joint_inertia_and_correction_along(tmp_path):
+    """A link all of whose parts were moved by one matrix: its joint, given inertial, correction, frame and the tool point go along,
+    so weighing the moved parts with the moved correction gives the moved link; one moved in part keeps its joint, and says so."""
+    import numpy as np
+
+    from model_crafter import calibrate
+    from model_crafter.frames import frame_matrix
+    from model_crafter.model import Model
+
+    rng = np.random.default_rng(3)
+    A = rng.normal(size=(3, 3))
+    I0, Iw, c0, cw = A @ A.T * 1e-3, np.diag([1e-3, 2e-3, 1.5e-3]), np.array([.1, .02, .3]), np.array([.11, 0, .29])
+    corr = calibrate.make((1.2, c0, I0), (0.9, cw, Iw), "test")
+    J = lambda n, o: {"name": n, "type": "revolute", "axis": [0, 0, 1], "origin_mm": o, "lower": -90, "upper": 90}   # noqa: E731
+
+    class M:
+        spec_file, step, cache = tmp_path / "robot.json", tmp_path / "a.step", tmp_path / "a-1"
+        parts = [{"id": i, "name": f"P{i}", "vol_cm3": 1.0, "bbox_mm": [0, 0, 0, 1, 1, 1]} for i in range(5)]
+        spec = {"origin_mm": [0, 0, 0], "tip": {"link": None, "point_mm": [10, 0, 0], "frame": None}, "links": [
+            {"name": "base", "parts": [0], "parent": None},
+            {"name": "arm", "parts": [1, 2], "parent": "base", "joint": J("j1", [1, 2, 3]), "correction": corr, "frame": {"z": "joint", "x": "+x"}},
+            {"name": "hand", "parts": [3, 4], "parent": "arm", "joint": J("j2", [5, 5, 5]), "inertial": {"mass": 1.0, "com_mm": [1, 0, 0], "I": np.eye(3).tolist(), "from": ""}}]}
+
+        def meshes(self):
+            return type("Z", (), {"files": []})()
+
+    c, s = np.cos(.4), np.sin(.4)
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = [[1, 0, 0], [0, c, -s], [0, s, c]], [20, 0, -7]
+    R, m = T[:3, :3], M()
+    F0 = frame_matrix(m.spec["links"][1]["frame"], m.spec["links"][1]["joint"])
+    said = Model.save_spec_after_edit(m, [], {"1": T.tolist(), "2": T.tolist(), "3": T.tolist()})
+    arm, hand = m.spec["links"][1:]
+    assert np.allclose(arm["joint"]["axis"], R[:, 2]) and np.allclose(arm["joint"]["origin_mm"], R @ [1, 2, 3] + T[:3, 3])
+    assert np.allclose(frame_matrix(arm["frame"], arm["joint"]), R @ F0)
+    mass, com, I = calibrate.add(arm, 0.9, R @ cw + T[:3, 3] * 1e-3, R @ Iw @ R.T)
+    assert mass == pytest.approx(1.2) and np.allclose(com, R @ c0 + T[:3, 3] * 1e-3, atol=1e-9) and np.allclose(I, R @ I0 @ R.T, atol=1e-9)
+    assert hand["joint"]["origin_mm"] == [5, 5, 5] and m.spec["tip"]["point_mm"] == [10, 0, 0]
+    assert any("1 of its 2 parts" in x for x in said) and any("given inertia" in x for x in said)
+    said = Model.save_spec_after_edit(m, [], {str(i): T.tolist() for i in (3, 4)})
+    assert np.allclose(hand["joint"]["origin_mm"], R @ [5, 5, 5] + T[:3, 3]) and np.allclose(hand["inertial"]["com_mm"], R @ [1, 0, 0] + T[:3, 3])
+    assert np.allclose(m.spec["tip"]["point_mm"], R @ [10, 0, 0] + T[:3, 3]) and said == ["hand moved with its joint"]
+
+
+def test_joint_sim_followers_and_loads_after_a_change():
+    """A joint that mimics another follows it and takes no command; the loads are there at once after the robot is changed at rest."""
+    from model_crafter.sim import JointSim
+
+    f = lambda n, mi=None: {"name": n, "type": "prismatic", "axis": [0, 0, 1], "origin_mm": [0, 0, 0], "lower": -50, "upper": 50, "effort": 9,   # noqa: E731
+                            "velocity": 0.1, **({"mimic": mi} if mi else {})}
+    spec = {"links": [{"name": "base", "parts": [], "parent": None}, {"name": "a", "parts": [], "parent": "base", "joint": f("fa")},
+                      {"name": "b", "parts": [], "parent": "base", "joint": f("fb", {"joint": "fa", "multiplier": -1.0, "offset": 0.0})}]}
+    mass = {"base": (1, [0, 0, 0]), "a": (0.5, [0, 0, 0]), "b": (0.5, [0, 0, 0])}
+    s = JointSim(spec, mass)
+    s.rebuild(spec, mass)
+    assert [round(abs(j["load"]), 3) for j in s.state()["joints"]] == [4.905, 4.905]
+    s.command({"fa": 40, "fb": 5})
+    for _ in range(500):
+        s.step(0.02)
+        assert s.joints[1]["q"] == -s.joints[0]["q"]
+    st = s.state()["joints"]
+    assert st[0]["q"] == 40.0 and st[1]["q"] == -40.0 and st[1]["follows"] == "fa" and st[0]["follows"] is None
+    s.sweep()
+    assert len(s.queue) == 3   # (the leader's alone)
+    spec["links"][1]["joint"]["mimic"] = {"joint": "fb"}   # each follows the other: no leader, so neither follows for ever
+    s.rebuild(spec, mass)
+
+
+def test_links_from_a_file_with_no_sub_assemblies():
+    from model_crafter.model import links_from_subs
+
+    class M:
+        parts = [{"id": i, "name": f"IRB1200GEN2_5kg-910_00_{n}", "group": "ASM", "kind": "part"} for i, n in
+                 enumerate(["Link02L_CAD", "BASE_CAD", "Working-space", "Link10_CAD", "Link01_CAD"])] + [{"id": 9, "name": "M3", "group": "ASM", "kind": "small"}]
+
+    L = links_from_subs(M())
+    assert [(x["name"], x["parts"], x["parent"]) for x in L] == [("base", [1], None), ("link01_cad", [4], "base"), ("link02l_cad", [0], "link01_cad"),
+                                                                ("link10_cad", [3], "link02l_cad")]
+    M.parts = M.parts[:1]
+    with pytest.raises(ValueError, match="by hand"):
+        links_from_subs(M())

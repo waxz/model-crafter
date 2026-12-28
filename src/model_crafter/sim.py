@@ -50,7 +50,11 @@ class JointSim:
 
     # ---------------------------------------------------------------- the robot
     def rebuild(self, spec: dict, link_mass: dict) -> None:
-        """The chain from the robot's spec; the joints' positions are kept by name."""
+        """The chain from the robot's spec; the joints' positions are kept by name, the loads weighed for them."""
+        with self.lock:   # (the loop may be running)
+            self._rebuild(spec, link_mass)
+
+    def _rebuild(self, spec: dict, link_mass: dict) -> None:
         old = {j["name"]: (j["q"], j["target"]) for j in getattr(self, "joints", [])}
         links = spec["links"]
         names = {L["name"] for L in links}
@@ -89,6 +93,34 @@ class JointSim:
             self.joints.append(j)
         self.mass = {n: (float(m), np.asarray(c, float)) for n, (m, c) in link_mass.items()}
         self.kids = {n: [c for c, p in self.parent.items() if p == n] for n in self.parent}
+        by = {j["name"]: j for j in self.joints}
+        for L in links:   # a joint that mimics another (a gripper's second finger): it follows it, it takes no command
+            mi, j = (L.get("joint") or {}).get("mimic"), self.jof.get(L["name"])
+            if j and mi and by.get(mi.get("joint")) not in (None, j):
+                j["mimic"] = (by[mi["joint"]], float(mi.get("multiplier", 1)), float(mi.get("offset") or 0))
+        for j in self.joints:   # (one that ends up following itself: free, as the URDF's readers would refuse it)
+            n, k = j, 0
+            while n.get("mimic") and k <= len(self.joints):
+                n, k = n["mimic"][0], k + 1
+            if n.get("mimic"):
+                j.pop("mimic")
+        self.follow()
+        self.loads(self.poses())
+
+    def follow(self) -> None:
+        """The mimicking joints put where the joint they follow has them, in their limits."""
+        def at(j):
+            if not j.get("mimic"):
+                return j["q"], j["v"]
+            lead, k, off = j["mimic"]
+            q, v = at(lead)
+            return k * q + off, k * v
+
+        for j in self.joints:
+            if j.get("mimic"):
+                q, v = at(j)
+                j["q"], j["v"] = float(np.clip(q, j["lo"], j["hi"])), v
+                j["target"] = j["q"]
 
     def motion(self, j: dict, q: float) -> np.ndarray:
         T = np.eye(4)
@@ -138,7 +170,7 @@ class JointSim:
                 self.queue = []
                 self.mode = "command"
             for j in self.joints:
-                if j["name"] in targets and targets[j["name"]] is not None:
+                if j["name"] in targets and targets[j["name"]] is not None and not j.get("mimic"):
                     j["target"] = float(np.clip(float(targets[j["name"]]) * j["k"], j["lo"], j["hi"]))
 
     def home(self) -> None:
@@ -165,6 +197,8 @@ class JointSim:
         """Each joint in turn to its lower limit, its upper limit, and back to 0 (a full turn's joints: ±90°)."""
         steps = []
         for j in self.joints:
+            if j.get("mimic"):
+                continue
             lo, hi = (j["lo"], j["hi"]) if math.isfinite(j["lo"]) else (-math.pi / 2, math.pi / 2)
             for v in (lo, hi, 0.0):
                 steps.append({j["name"]: v / j["k"]})
@@ -178,6 +212,8 @@ class JointSim:
         moving = False
         with self.lock:
             for j in self.joints:
+                if j.get("mimic"):
+                    continue
                 vmax = j["vmax"] * self.speed
                 amax = vmax * ACCEL_PER_SPEED
                 e = j["target"] - j["q"]
@@ -194,6 +230,7 @@ class JointSim:
                 if j["q"] in (j["lo"], j["hi"]) and j["q"] != j["target"]:
                     j["v"] = 0.0
                 moving = True
+            self.follow()
             if not moving and self.queue:
                 self.command(self.queue.pop(0), clear_queue=False)
                 moving = True
@@ -202,6 +239,10 @@ class JointSim:
         return moving
 
     def state(self) -> dict:
+        with self.lock:
+            return self._state()
+
+    def _state(self) -> dict:
         out = []
         for j in self.joints:
             k = j["k"]
@@ -209,7 +250,8 @@ class JointSim:
             out.append({"name": j["name"], "link": j["link"], "type": j["type"], "q": round(j["q"] / k, 3), "target": round(j["target"] / k, 3),
                         "v": round(j["v"] / k, 2), "lo": None if not math.isfinite(j["lo"]) else round(j["lo"] / k, 3),
                         "hi": None if not math.isfinite(j["hi"]) else round(j["hi"] / k, 3), "unit": "mm" if j["type"] == "prismatic" else "°",
-                        "load": round(j["load"], 4), "effort": eff, "load_pct": round(100 * abs(j["load"]) / eff, 1) if eff > 0 else None})
+                        "load": round(j["load"], 4), "effort": eff, "follows": j["mimic"][0]["name"] if j.get("mimic") else None,
+                        "load_pct": round(100 * abs(j["load"]) / eff, 1) if eff > 0 else None})
         return {"running": self.running, "mode": self.mode, "speed": self.speed, "queue": len(self.queue), "joints": out,
                 "moving": any(abs(j["v"]) > 0 for j in self.joints), "overloaded": [j["name"] for j in self.joints if j["effort"] > 0 and abs(j["load"]) > j["effort"]]}
 
@@ -231,8 +273,9 @@ class JointSim:
         moving = self.step(dt)
         n += 1
         if moving or was:
-            T = self.poses()
-            self.loads(T)
+            with self.lock:
+                T = self.poses()
+                self.loads(T)
             if self.on_poses and (n % POSE_EVERY == 0 or not moving):
                 self.on_poses(T, not moving)   # (the axes redrawn once the motion stops)
         if self.on_state and ((moving and n % STATE_EVERY == 0) or (was and not moving)):   # (and once when it stops)

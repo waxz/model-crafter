@@ -122,7 +122,17 @@ def edit(src: str, out: str, job: dict, log=print) -> dict:
         for i in chosen:   # its highest placement whose parts are all chosen (its own, at least)
             p = paths[i]
             keys.add(next(tuple(p[:n]) for n in range(2, len(p) + 1) if under[tuple(p[:n])] <= chosen))
-        return sorted(k for k in keys if not any(k[:m] in keys for m in range(2, len(k))))
+        keys = sorted(k for k in keys if not any(k[:m] in keys for m in range(2, len(k))))
+        for k in keys:
+            alone(k)
+        return keys
+
+    def alone(key: tuple) -> None:
+        """A placement inside a sub-assembly that is itself placed more than once is one and the same in all its copies: refused, as the
+        edit would change the others too without a word."""
+        copies = {tuple(p[:p.index(key[-1]) + 1]) for p in paths.values() if key[-1] in p}
+        if len(copies) > 1:
+            raise RuntimeError(f"{name(label(key[-1])) or 'a part chosen'} is inside a sub-assembly placed {len(copies)} times: an edit here would change every copy. Choose the whole sub-assembly")
 
     def world(chain: tuple):
         """The world location of the assembly a placement is in (the components above it, composed)."""
@@ -150,6 +160,7 @@ def edit(src: str, out: str, job: dict, log=print) -> dict:
 
     res = {"deleted": [], "moved": {}, "replaced": [], "inserted": []}
     gone: set = set()
+    changed: list = []   # (the assemblies edited)
     for op in job.get("ops") or []:
         kind = op.get("op")
         if kind == "delete":
@@ -167,6 +178,7 @@ def edit(src: str, out: str, job: dict, log=print) -> dict:
             for key in cover([int(i) for i in op.get("ids") or []]):
                 comp = label(key[-1])
                 parent = comp.Father()
+                changed.append(parent)
                 P = world(key)
                 new_loc = P.Inverted().Multiplied(T).Multiplied(P).Multiplied(st.GetLocation_s(comp))
                 proto, nm = referred(comp), name(comp)
@@ -181,7 +193,9 @@ def edit(src: str, out: str, job: dict, log=print) -> dict:
             i = int(op["id"])
             if i not in paths or len(paths[i]) < 2:
                 raise RuntimeError("the part to replace has no placement in the scan")
+            alone(tuple(paths[i]))
             comp = label(paths[i][-1])
+            changed.append(comp.Father())
             parent, loc, old = comp.Father(), st.GetLocation_s(comp), referred(comp)
             proto = st.AddShape(_shape_of(op["step"]), False)
             TDataStd_Name.Set_s(proto, TCollection_ExtendedString(Path(op["step"]).stem))
@@ -201,6 +215,17 @@ def edit(src: str, out: str, job: dict, log=print) -> dict:
             log(f"inserted {Path(op['step']).name}")
         else:
             raise RuntimeError(f"unknown edit {kind}")
+    # OpenCascade makes an assembly's shape again only when it sees its components changed, and a sub-assembly placed elsewhere is not
+    # seen (the file was written with it where it was): a small box put into each edited assembly and taken out again makes it look.
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+
+    if changed:
+        box = st.AddShape(BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape(), False)
+        tmp = [st.AddComponent(a, box, TopLoc_Location()) for a in changed]
+        st.UpdateAssemblies()
+        for c in tmp:
+            st.RemoveComponent(c)
+        st.RemoveShape(box, True)
     st.UpdateAssemblies()
     w = STEPCAFControl_Writer()
     w.SetNameMode(True)

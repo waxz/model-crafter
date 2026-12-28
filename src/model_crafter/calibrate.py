@@ -59,6 +59,14 @@ def add(L: dict, mass: float, com, I) -> tuple:
     return m, c, (J + J.T) / 2
 
 
+def turned(k: dict, M) -> dict:
+    """A correction carried by the rigid move M (4x4, mm: an assembly edit's): it goes with the link it belongs to."""
+    M = np.asarray(M, float)
+    R, t = M[:3, :3], M[:3, 3] * 1e-3
+    return {**k, "at": [float(x) for x in R @ np.asarray(k["at"], float) + t], "moment": [float(x) for x in R @ np.asarray(k["moment"], float)],
+            "I": [[float(x) for x in r] for r in R @ np.asarray(k["I"], float) @ R.T]}
+
+
 def weigh(model, L: dict, spec: dict) -> tuple:
     """(mass, com, I) of a link from its parts alone (materials, fills, own masses)."""
     from model_crafter import urdf_builder as ub

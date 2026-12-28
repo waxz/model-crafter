@@ -71,7 +71,7 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
   here: dynamics, contacts, self-collision (Create URDF, then robot-studio's MuJoCo, Steel or Isaac Sim).
 - **Robot**: links (their parts, a material or a typed mass), joints (parent, type; the axis from a detected axis, faces picked in
   the 3D view, ±x/±y/±z or typed, ⇄ Flip; its point; limits, effort, speed). *Links from sub-assemblies* and *Joints from axes*
-  make a first guess. Masses and inertia from the meshes.
+  make a first guess. A file with no sub-assemblies (a maker's arm, one body a link) gives a link a part, in the order of their names. Masses and inertia from the meshes.
 - **One thing at a time on the left**: with no command open, the navigator and its card (Assembly: the status card, the filters,
   the parts with their axes; Robot: the link's details card and the chain); a command that is a panel of its own (Joint Panel,
   Exploded View, Mass Properties, Create URDF, Export to Studio, Open, Edit, Insert) takes the whole left side; one that works on a
@@ -187,7 +187,10 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
 - **Edit the assembly** (Assembly → Delete Parts, Move / Rotate, Replace Part, Insert Part, Undo Edit): done on the server with
   OpenCascade (`assembly_edit.py`), on the STEP itself: each edit writes a new version (`DIR/steps/<file>.eN.step`) and opens it;
   the robot's links are carried over exactly (the edit moves the robot's record of the parts it moved); Undo Edit opens the
-  version before, with the robot as it was. A sub-assembly whose parts are all selected is deleted or moved as a whole.
+  version before, with the robot as it was. A sub-assembly whose parts are all selected is deleted or moved as a whole. A link whose parts
+  all moved takes its joint, frame, given inertia, correction and tool point along (the links on it stay unless they are moved too); one
+  moved in part keeps its joint, and the cue line says so. A part inside a sub-assembly that is placed more than once is refused: the edit
+  would change every copy.
 - **Edit** (the round trip with [SolidCraft](https://github.com/tangency-labs/solidcraft)): *Download STEP*, *Edit in SolidCraft*
   (its web editor, served by model-crafter on the same port, in a new tab: drag the STEP in, edit the parts and the assembly,
   File → Export STEP), *Load Edited STEP* (uploaded in chunks), or *Open STEP…* by its path (SolidCraft's desktop app). The open
