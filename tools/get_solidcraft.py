@@ -19,10 +19,10 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "0.73.0"
+VERSION = "0.76.0"
 BASE = f"https://github.com/tangency-labs/solidcraft/releases/download/v{VERSION}/"
-FILES = {"cli": (f"solidcraft-cli-{VERSION}-linux-x86_64.tar.gz", "7ac0b38256450bc4579180b43885e1dad7d8a4d64adb0f0e459bbb84c2e9e168", "solidcraft-cli"),
-         "web": (f"solidcraft-web-{VERSION}.zip", "0d9853467c3f16f20612f08e1ddc1b755e3f093844bbf1ca2070758c068dede4", "solidcraft-web")}
+FILES = {"cli": (f"solidcraft-cli-{VERSION}-linux-x86_64.tar.gz", "223e920db124747d6df5f3317d051c2f8ee2fe21f37e1873889454be6d26019b", "solidcraft-cli"),
+         "web": (f"solidcraft-web-{VERSION}.zip", "4d02c917cdf1430796bbe2dbbce30f17b76bb747c670b45b3ccfd0c1c73de847", "solidcraft-web")}
 VENDOR = Path(__file__).resolve().parents[1] / "vendor"
 
 

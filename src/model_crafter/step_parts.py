@@ -13,6 +13,7 @@ The parts to analyse are chosen by hand from the list: only those are meshed. An
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -75,9 +76,10 @@ def label_entry(lab) -> str:
     return s.ToCString()
 
 
-def xcaf_leaves(st):
+def xcaf_leaves(st, defs: list | None = None):
     """Every placed part of an XCAF document, in the order the scan numbers them: (its name, its assembly path, its shape where it is
-    placed, its placement: [the free shape's entry, then each component's from the top down])."""
+    placed, its placement: [the free shape's entry, then each component's from the top down]). defs: filled with each one's definition
+    (its label's entry): a part placed many times has one."""
     from OCP.collections import Sequence_TDF_Label as TDF_LabelSequence
     from OCP.TDataStd import TDataStd_Name
     from OCP.TDF import TDF_Label
@@ -102,6 +104,8 @@ def xcaf_leaves(st):
                     walk(ref, loc * cl, trail + ([nm] if nm else []), chain + [label_entry(c)])
         else:
             out.append((name_of(lab), " / ".join(trail), st.GetShape_s(lab).Moved(loc), chain))
+            if defs is not None:
+                defs.append(label_entry(lab))
 
     free = TDF_LabelSequence()
     st.GetFreeShapes(free)
@@ -119,62 +123,65 @@ def exact_props(g) -> dict:
     return {"vol_mm3": abs(m), "com_mm": [c.X(), c.Y(), c.Z()], "I_mm5": [[s * M.Value(i, j) for j in (1, 2, 3)] for i in (1, 2, 3)]}
 
 
+def _pose(sh) -> np.ndarray:
+    t = sh.Location().Transformation()
+    return np.array([[t.Value(r, c) for c in range(1, 5)] for r in range(1, 4)] + [[0.0, 0.0, 0.0, 1.0]])
+
+
+def scan(path: Path, out: Path, log=print, doc_of=None) -> dict:
+    """A STEP's parts, meshes and colours into OUT. doc_of: the reader (worker.py's keeps the file in memory for the edits after)."""
+    if path.suffix.lower() not in (".step", ".stp"):
+        raise RuntimeError("model-crafter reads STEP assemblies (.step, .stp)")
+    t0 = time.time()
+    if not have_ocp():
+        return {"parts": len(scan_step(path, out, log)["parts"]), "seconds": round(time.time() - t0, 1)}
+    from model_crafter import assembly_edit, step_colors
+
+    doc, st = (doc_of or assembly_edit._doc)(str(path))
+    log(f"read {path.name} ({time.time() - t0:.0f} s)")
+    info = scan_doc(st, path, out, log)
+    try:   # (the file is open: its colours now, not by reading it once more)
+        write_atomic(out / "colors.json", json.dumps({"parts": step_colors.read_doc(doc, st, info["parts"])}))
+    except Exception as e:  # noqa: BLE001  (read by themselves later, or the page says that they cannot be)
+        log(f"the colours not read with the parts: {e}")
+    return {"parts": len(info["parts"]), "seconds": round(time.time() - t0, 1)}
+
+
 def scan_ocp(path: Path, out: Path, log=print) -> dict:
-    """A STEP read straight by OpenCASCADE (cadquery-ocp): the assembly tree with the parts' names, every part tessellated
-    (BRepMesh, threads inside): the list AND the display meshes in one go (gmsh's meshing of a whole assembly stalled)."""
+    from model_crafter.assembly_edit import _doc
+
+    _d, st = _doc(str(path))   # (the document held: its tool is empty without it)
+    return scan_doc(st, path, out, log)
+
+
+def scan_doc(st, path: Path, out: Path, log=print) -> dict:
+    """An open STEP's assembly tree with the parts' names, every part tessellated (BRepMesh, threads inside): the list AND the display
+    meshes in one go (gmsh's meshing of a whole assembly stalled). A part placed many times is meshed and weighed once, then placed."""
     from OCP.Bnd import Bnd_Box
     from OCP.BRep import BRep_Tool
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepGProp import BRepGProp
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.GProp import GProp_GProps
-    from OCP.IFSelect import IFSelect_RetDone
-    from OCP.STEPCAFControl import STEPCAFControl_Reader
-    from OCP.TCollection import TCollection_ExtendedString
-    from OCP.TDataStd import TDataStd_Name
-    from OCP.TDocStd import TDocStd_Document
     from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS
-    from OCP.XCAFApp import XCAFApp_Application
-    from OCP.XCAFDoc import XCAFDoc_DocumentTool
 
     t0 = time.time()
-    app = XCAFApp_Application.GetApplication_s()
-    doc = TDocStd_Document(TCollection_ExtendedString("XmlOcaf"))
-    app.NewDocument(TCollection_ExtendedString("MDTV-XCAF"), doc)
-    rd = STEPCAFControl_Reader()
-    rd.SetNameMode(True)
-    if rd.ReadFile(str(path)) != IFSelect_RetDone or not rd.Transfer(doc):
-        raise RuntimeError(f"cannot read {path.name}")
-    st = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
-    log(f"read {path.name} ({time.time() - t0:.0f} s)")
+    defs: list = []
+    leaves = xcaf_leaves(st, defs)
+    log(f"{len(leaves)} parts in the assembly, {len(set(defs))} different")
+    arrays, parts, made = {}, [], {}
 
-    def name_of(lab) -> str:
-        n = TDataStd_Name()
-        return n.Get().ToExtString() if lab.FindAttribute(TDataStd_Name.GetID_s(), n) else ""
-
-    leaves = []  # (name, assembly path, shape placed in the assembly, its placement: the labels from the free shape down)
-    for nm, group, sh, chain in xcaf_leaves(st):
-        leaves.append((nm, group, sh, chain))
-    log(f"{len(leaves)} parts in the assembly ({time.time() - t0:.0f} s)")
-    arrays, parts = {}, []
-    for i, (nm, group, sh, chain) in enumerate(leaves):
-        box = Bnd_Box()
-        BRepBndLib.Add_s(sh, box)
-        if box.IsVoid():
-            continue
-        lo, hi = box.CornerMin(), box.CornerMax()
-        x0, y0, z0, x1, y1, z1 = lo.X(), lo.Y(), lo.Z(), hi.X(), hi.Y(), hi.Z()
-        diag = max(x1 - x0, y1 - y0, z1 - z0)
+    def shape_of(sh, diag: float) -> dict | None:
+        """The first placement of a part: its mesh (mm, where it is), faces and exact mass properties."""
         BRepMesh_IncrementalMesh(sh, float(np.clip(diag / 250.0, 0.04, 0.5)), False, 0.5, True)
         props = GProp_GProps()
         BRepGProp.VolumeProperties_s(sh, props)
         V, F, S, C, A = [], [], [], [], []
-        base = 0
+        base = fid = 0
         ex = TopExp_Explorer(sh, TopAbs_FACE)
-        fid = 0
         while ex.More():
             face = TopoDS.Face(ex.Current())
             loc = TopLoc_Location()
@@ -201,24 +208,43 @@ def scan_ocp(path: Path, out: Path, log=print) -> dict:
                 C.append((P.mean(1) * ar[:, None]).sum(0) / max(float(ar.sum()), 1e-12))
                 A.append(float(ar.sum()))
             else:
-                C.append(np.zeros(3))
+                C.append(np.full(3, np.nan))   # (a face without a mesh: at 0 for every placement, below)
                 A.append(0.0)
             fid += 1
             ex.Next()
         if not F:
+            return None
+        return {"T": _pose(sh), "v": np.vstack(V), "f": np.vstack(F).astype(np.int32), "s": np.concatenate(S), "c": np.asarray(C), "a": np.asarray(A, np.float32),
+                "faces": fid, "vol": abs(props.Mass()) * 1e-3, "exact": exact_props(props)}
+
+    for i, ((nm, group, sh, chain), key) in enumerate(zip(leaves, defs)):
+        box = Bnd_Box()
+        BRepBndLib.Add_s(sh, box)
+        if box.IsVoid():
             continue
-        pid = len(parts)
-        arrays[f"v{pid}"] = (np.vstack(V) * 1e-3).astype(np.float32)  # mm to m
-        arrays[f"f{pid}"] = np.vstack(F).astype(np.int32)
-        arrays[f"s{pid}"] = np.concatenate(S)
-        arrays[f"c{pid}"] = np.asarray(C, np.float32)  # the faces' centres (mm) and areas (mm2): the strength check finds them again
-        arrays[f"a{pid}"] = np.asarray(A, np.float32)
-        vol = abs(props.Mass()) * 1e-3
+        lo, hi = box.CornerMin(), box.CornerMax()
+        x0, y0, z0, x1, y1, z1 = lo.X(), lo.Y(), lo.Z(), hi.X(), hi.Y(), hi.Z()
+        if key not in made:
+            made[key] = shape_of(sh, max(x1 - x0, y1 - y0, z1 - z0))
+        g = made[key]
+        if g is None:
+            continue
+        M = _pose(sh) @ np.linalg.inv(g["T"])   # (from the first placement to this one)
+        R, t = M[:3, :3], M[:3, 3]
+        if not np.allclose(R @ R.T, np.eye(3), atol=1e-9) or np.linalg.det(R) < 0:   # (mirrored or scaled: on its own)
+            g = shape_of(sh, max(x1 - x0, y1 - y0, z1 - z0))
+            if g is None:
+                continue
+            R, t = np.eye(3), np.zeros(3)
+        pid, e = len(parts), g["exact"]
+        arrays[f"v{pid}"] = ((g["v"] @ R.T + t) * 1e-3).astype(np.float32)  # mm to m
+        arrays[f"f{pid}"], arrays[f"s{pid}"], arrays[f"a{pid}"] = g["f"], g["s"], g["a"]
+        arrays[f"c{pid}"] = np.nan_to_num(g["c"] @ R.T + t).astype(np.float32)  # the faces' centres (mm) and areas (mm2): the strength check finds them again
         leaf = re.sub(r"\.(step|stp)$", "", nm, flags=re.I) or f"(unnamed part {i})"
-        parts.append(dict(id=pid, tag=pid, name=leaf, group=group, vol_cm3=round(vol, 3), kind=_kind(leaf, vol),
+        parts.append(dict(id=pid, tag=pid, name=leaf, group=group, vol_cm3=round(g["vol"], 3), kind=_kind(leaf, g["vol"]),
                           ext_mm=[round(x1 - x0, 1), round(y1 - y0, 1), round(z1 - z0, 1)],
-                          bbox_mm=[round(x, 1) for x in (x0, y0, z0, x1, y1, z1)], tris=int(len(arrays[f"f{pid}"])), faces=fid, path=chain,
-                          exact=exact_props(props)))
+                          bbox_mm=[round(x, 1) for x in (x0, y0, z0, x1, y1, z1)], tris=int(len(g["f"])), faces=g["faces"], path=chain,
+                          exact={"vol_mm3": e["vol_mm3"], "com_mm": (R @ np.asarray(e["com_mm"]) + t).tolist(), "I_mm5": (R @ np.asarray(e["I_mm5"]) @ R.T).tolist()}))
     log(f"{len(parts)} parts tessellated ({time.time() - t0:.0f} s)")
     return _save(out, parts, arrays, str(path))
 
@@ -387,11 +413,21 @@ def scan_mesh(path: Path, out: Path, log=print) -> dict:
     return _save(out, parts, arrays, str(path))
 
 
+def write_atomic(f: Path, text: str) -> None:
+    """Whole or not at all: a stop in the middle leaves the file as it was."""
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(f)
+
+
 def _save(out: Path, parts: list, arrays: dict, src: str) -> dict:
     out.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(out / "meshes.npz", **arrays)
-    info = dict(source=src, parts=parts, made=time.time())
-    (out / "parts.json").write_text(json.dumps(info))
+    tmp = out / "meshes.tmp.npz"
+    np.savez(tmp, **arrays)   # (not compressed: each part is unpacked again at every use of it)
+    tmp.replace(out / "meshes.npz")
+    st = os.stat(src) if os.path.isfile(src) else None
+    info = dict(source=src, parts=parts, made=time.time(), stamp=[st.st_mtime_ns, st.st_size] if st else None)
+    write_atomic(out / "parts.json", json.dumps(info))   # (last: with it the scan is whole)
     return info
 
 
@@ -416,9 +452,8 @@ def main(argv=None) -> int:
     if a.cmd == "mesh":
         info = mesh_step(p, Path(a.out), [int(x) for x in a.ids.split(",") if x], workers=a.workers)
     else:
-        if p.suffix.lower() not in (".step", ".stp"):
-            raise SystemExit("model-crafter reads STEP assemblies (.step, .stp)")
-        info = scan_ocp(p, Path(a.out)) if have_ocp() else scan_step(p, Path(a.out))
+        scan(p, Path(a.out))
+        info = json.loads((Path(a.out) / "parts.json").read_text())
     print(f"done: {len(info['parts'])} parts in {time.time() - t:.0f} s", flush=True)
     return 0
 

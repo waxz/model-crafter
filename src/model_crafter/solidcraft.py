@@ -18,11 +18,13 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 import numpy as np
 
+_READING = threading.Lock()   # one reading of a STEP at a time (3.6 GB on the reBot)
 PREFIX = "L_"   # the links' components (kept apart from the file's own components' names)
 
 
@@ -62,13 +64,27 @@ def run(commands: list[dict], work: Path, log=print, in_design: Path | None = No
 
 def prepare(model, log=print) -> dict:
     """The STEP read by SolidCraft and saved as a design; every body's name, box and placement path, the import's component."""
-    work = model.out / "solidcraft"
-    design, meta = work / "import.sc", work / "import.json"
-    sha = f"{model.step.stat().st_size}-{int(model.step.stat().st_mtime)}"
+    with _READING:
+        return prepared(model) or _prepare(model, log)
+
+
+def stamp(step: Path) -> str:
+    return f"{step.stat().st_size}-{int(step.stat().st_mtime)}"
+
+
+def prepared(model) -> dict | None:
+    """What prepare() kept, if it is of the STEP open now."""
+    design, meta = model.out / "solidcraft" / "import.sc", model.out / "solidcraft" / "import.json"
     if design.is_file() and meta.is_file():
         m = json.loads(meta.read_text(encoding="utf-8"))
-        if m.get("source") == str(model.step) and m.get("stamp") == sha:
+        if m.get("source") == str(model.step) and m.get("stamp") == stamp(model.step):
             return m
+    return None
+
+
+def _prepare(model, log=print) -> dict:
+    work = model.out / "solidcraft"
+    design, meta, sha = work / "import.sc", work / "import.json", stamp(model.step)
     log("SolidCraft is reading the STEP (a few minutes the first time)")
     r = run([{"command": "file.insert_step", "params": {"path": str(model.step), "names": "product"}}], work / "import_run", log, save=design)
     ins = r[0]
@@ -86,9 +102,9 @@ def match(parts: list[dict], bodies: list[dict]) -> tuple[dict, list[str]]:
     """{part id: (leaf placement id, its path, its bodies' names)}: each of our parts to the SolidCraft placement that is the same
     part. Both read the same file: the name (SolidCraft's, without its copy number), the volume (both exact) and the box (ours can
     be up to a millimetre or two looser: OpenCascade's boxes keep a margin) decide; a placement of several bodies counts as one."""
-    leaves: dict[int, dict] = {}
+    leaves: dict[tuple, dict] = {}   # (by the whole path: a sub-assembly placed twice shows the same placement ids twice)
     for b in bodies:
-        leaf = b["path"][-1]
+        leaf = tuple(b["path"])
         x = leaves.setdefault(leaf, {"path": b["path"], "names": [], "lo": np.full(3, np.inf), "hi": np.full(3, -np.inf), "vol": 0.0})
         x["names"].append(b["name"])
         x["lo"] = np.minimum(x["lo"], b["bbox"][:3])
@@ -107,7 +123,7 @@ def match(parts: list[dict], bodies: list[dict]) -> tuple[dict, list[str]]:
             d = float(np.abs(np.r_[x["lo"], x["hi"]] - bb).max())
             dc = float(np.linalg.norm((x["lo"] + x["hi"]) / 2 - (bb[:3] + bb[3:]) / 2))   # the boxes' middles
             named = any(base(n) == p["name"] for n in x["names"])
-            dv = abs(x["vol"] - vol) / max(vol, 1e-9) if vol > 0 else 0.0
+            dv = max(abs(x["vol"] - vol) - 0.5, 0.0) / max(vol, 1e-9) if vol > 0 else 0.0   # (ours is rounded to 1 mm³)
             ok = ((named and d <= max(2.0, 0.05 * size) and dv <= 0.03) or (named and dv <= 0.005 and dc <= 0.5 * size)
                   or (d <= 0.5 and dv <= 0.01))
             d = min(d, dc)
@@ -119,7 +135,7 @@ def match(parts: list[dict], bodies: list[dict]) -> tuple[dict, list[str]]:
             warn.append(f"{p['name']} (part {p['id']}): not found in SolidCraft's reading of the file ({why}): left out")
             continue
         taken.add(best[0])
-        out[p["id"]] = (best[0], leaves[best[0]]["path"], leaves[best[0]]["names"])
+        out[p["id"]] = (best[0][-1], leaves[best[0]]["path"], leaves[best[0]]["names"])
     return out, warn
 
 

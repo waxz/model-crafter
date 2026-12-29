@@ -126,6 +126,8 @@
   <button data-hud="axes" id="hudaxes" title="the detected axes (bores, shafts): shown while exploring the assembly or editing a link or joint; on: everywhere">⌀ Axes</button>
   <button data-hud="frames" id="hudframes" title="the links' origin frames (x red, y green, z blue): all, the open link's, none">⊥ Frames</button>
   <span class="hud-sep"></span>
+  <button id="dkbtn" title="SolidCraft's editor as the 3D view: the shapes edited beside the robot's panels">✎ SolidCraft</button>
+  <button id="fcbtn" title="FreeCAD as the 3D view: the shapes edited beside the robot's panels">✎ FreeCAD</button>
   <button data-hud="explode" id="exbtn" title="the exploded view (E)">✣</button>
 </div>
 <!-- shown while parts are isolated or the view is exploded (as SolidWorks' Exit Isolate bar): moved over the 3D view -->
@@ -138,3 +140,6 @@
 <div id="cue" class="cue"><span id="cueline">Select parts in the navigator or the 3D view.</span><span class="cue-grow"></span>
   <span id="selchip" class="mc-chip">nothing selected</span><span id="st-parts"></span><span id="st-robot"></span><span>MMGS</span></div>
 <input type="file" id="upfile" accept=".step,.stp" hidden>
+<!-- the SolidCraft view (panel.js, loaded after it, uses it) -->
+<script src="/static/dock.js"></script>
+<script src="/static/dockfc.js"></script>

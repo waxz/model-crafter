@@ -158,6 +158,160 @@ def _assembly_step(tmp: Path) -> Path:
     return out
 
 
+def test_a_reshaped_part_stays_in_its_link_and_the_edit_is_told():
+    """A part cut or grown in the editor: found by its name where that is certain, else reported lost; parts_diff tells all the parts."""
+    from model_crafter.model import given_masses, parts_diff, remap_parts
+
+    q = lambda i, n, v, bb: {"id": i, "name": n, "vol_cm3": v, "bbox_mm": bb}   # noqa: E731
+    old = [q(0, "ARM", 180.0, [0, 0, 0, 200, 30, 30]), q(1, "SCREW", 1.0, [0, 0, 0, 5, 5, 40]), q(2, "SCREW", 1.0, [100, 0, 0, 105, 5, 40]),
+           q(3, "SOLID", 50.0, [0, 0, 100, 50, 50, 150]), q(4, "SOLID", 9.0, [0, 80, 0, 20, 100, 20]), q(5, "BASE", 400.0, [0, 0, -40, 100, 100, 0])]
+    new = [q(0, "BASE", 400.02, [0, 0, -40, 100, 100, 0]),            # as it was (the meshed volume a little off)
+           q(1, "ARM", 90.0, [0, 0, 0, 100, 30, 30]),                 # cut in half
+           q(2, "SCREW", 0.8, [0, 0, 0, 5, 5, 34]), q(3, "SCREW", 1.0, [100, 0, 0, 105, 5, 40]),   # one of two shortened
+           q(4, "SOLID", 9.0, [0, 80, 0, 20, 100, 20]), q(5, "SOLID", 0.5, [10, 10, 110, 14, 14, 120]),   # 3 deleted, a small new one in its place
+           q(6, "PIN", 2.0, [300, 0, 0, 305, 5, 5])]
+    refs = {p["id"]: p for p in old}
+    assert remap_parts(refs, new)[1] == [0, 3, 1]                      # (matching a config to its file stays strict)
+    moved, lost = remap_parts(refs, new, reshaped=True)
+    assert moved == {5: [0], 0: [1], 1: [2], 2: [3], 4: [4]} and lost == [3]
+    d = parts_diff(old, new)
+    assert [(c["name"], c["from_cm3"], c["to_cm3"]) for c in d["changed"]] == [("ARM", 180.0, 90.0), ("SCREW", 1.0, 0.8)]
+    assert d["changed"][0]["moved_mm"] == 50.0 and d["gone"] == ["SOLID"] and d["added"] == ["SOLID", "PIN"] and d["same"] == 3
+    spec = {"links": [{"name": "a", "parts": [1], "mass_kg": 2.0}, {"name": "b", "parts": [2]}, {"name": "c", "parts": [0], "mass_kg": 1.0}], "part_mass": {"2": {"kg": 1}}}
+    assert given_masses(spec, [c["id"] for c in d["changed"]]) == ["a", "b"]
+
+
+def test_chosen_parts_taken_out_and_put_back_reshaped(tmp_path):
+    """take writes the chosen parts where they are, by name and id; reshape puts the changed ones back in their old placement (in a
+    sub-assembly that was turned and moved), leaves the others alone, deletes a missing one and adds a new one."""
+    from model_crafter import assembly_edit as ae
+    from model_crafter.step_parts import scan_ocp, xcaf_leaves
+
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.gp import gp_Pnt
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TopLoc import TopLoc_Location
+
+    quiet = lambda s: None   # noqa: E731
+    scan = lambda f, n: scan_ocp(f, tmp_path / n, log=quiet)["parts"]   # noqa: E731
+    first = _assembly_step(tmp_path)
+    ids = {p["name"]: p["id"] for p in scan(first, "s0")}
+    turned = {"parts": {str(p["id"]): p["path"] for p in scan(first, "s0")},
+              "ops": [{"op": "move", "ids": [ids["ARMBOX"], ids["SHAFT"]], "translate": [10, 20, 0], "rotate": {"axis": [0, 0, 1], "point": [0, 0, 0], "deg": 90}}]}
+    src = tmp_path / "turned.step"
+    ae.edit(str(first), str(src), turned, log=quiet)
+    parts = scan(src, "s1")
+    by = {p["name"]: p for p in parts}
+    job = {"parts": {str(p["id"]): p["path"] for p in parts}, "ids": [by["ARMBOX"]["id"], by["SHAFT"]["id"], by["BASE"]["id"]]}
+    got = tmp_path / "parts.step"
+    assert ae.take(str(src), str(got), job, log=quiet)["parts"] == 3
+    out = {p["name"]: p for p in scan(got, "s2")}
+    assert set(out) == {f"{n}__p{by[n]['id']}" for n in by}
+    assert all(abs(x - y) < 0.2 for n in by for x, y in zip(by[n]["bbox_mm"], out[f"{n}__p{by[n]['id']}"]["bbox_mm"]))   # where they are
+
+    def edited(name, keep, extra=None, rename=False):   # what an editor would give back: the arm cut short, the kept parts, a new block
+        _doc, st = ae._doc(str(got))
+        new, to = ae._empty()
+        top = to.NewShape()
+        for nm, _g, sh, _c in xcaf_leaves(st):
+            if nm.split("__")[0] not in keep:
+                continue
+            if nm.startswith("ARMBOX"):
+                b = out[nm]["bbox_mm"]
+                sh = BRepAlgoAPI_Cut(sh, BRepPrimAPI_MakeBox(gp_Pnt(b[0] - 1, b[4] - 50, b[2] - 1), gp_Pnt(b[3] + 1, b[4] + 1, b[5] + 1)).Shape()).Shape()
+            lab = to.AddShape(ae._one([sh]), False)
+            TDataStd_Name.Set_s(lab, TCollection_ExtendedString("Body" if rename else nm))
+            to.AddComponent(top, lab, TopLoc_Location())
+        if extra:
+            lab = to.AddShape(BRepPrimAPI_MakeBox(gp_Pnt(*extra), 10, 10, 10).Shape(), False)
+            TDataStd_Name.Set_s(lab, TCollection_ExtendedString("BLOCK"))
+            to.AddComponent(top, lab, TopLoc_Location())
+        to.UpdateAssemblies()
+        ae._write(new, str(tmp_path / name))
+        return str(tmp_path / name)
+
+    res = ae.edit(str(src), str(tmp_path / "back.step"), {**job, "ops": [{"op": "reshape", "ids": job["ids"], "step": edited("e.step", {"ARMBOX", "BASE"}, (100, 100, 0))}]}, log=quiet)
+    assert res["replaced"] == [by["ARMBOX"]["id"]] and res["deleted"] == [by["SHAFT"]["id"]] and res["inserted"] == ["BLOCK"]
+    now = {p["name"]: p for p in scan(tmp_path / "back.step", "s3")}
+    assert set(now) == {"ARMBOX", "BASE", "BLOCK"} and now["ARMBOX"]["group"] == by["ARMBOX"]["group"]
+    assert abs(now["ARMBOX"]["vol_cm3"] - (180 - 45)) < 0.01                    # 50 of its 200 mm off
+    was = by["ARMBOX"]["bbox_mm"]
+    assert all(abs(x - y) < 0.2 for x, y in zip(now["ARMBOX"]["bbox_mm"], [*was[:4], was[4] - 50, was[5]]))
+    assert all(abs(x - y) < 0.2 for x, y in zip(now["ARMBOX"]["bbox_mm"], res["now"][str(by["ARMBOX"]["id"])]["bbox_mm"]))
+    assert abs(now["BLOCK"]["bbox_mm"][0] - 100) < 0.2 and abs(now["BASE"]["vol_cm3"] - 400) < 1e-3
+    with pytest.raises(RuntimeError, match="keep the components' names"):      # every name lost: refused, not taken as all deleted
+        ae.edit(str(src), str(tmp_path / "no.step"), {**job, "ops": [{"op": "reshape", "ids": job["ids"], "step": edited("r.step", {"BASE"}, None, True)}]}, log=quiet)
+    with pytest.raises(RuntimeError, match="no placement"):
+        ae.take(str(src), str(got), {**job, "ids": [99]}, log=quiet)
+
+
+def test_a_split_parts_given_mass_is_shared_not_repeated(tmp_path):
+    import json
+
+    from model_crafter.model import Model
+
+    step = tmp_path / "arm.step"
+    step.write_text("x")
+    part = lambda i, n, v, bb: {"id": i, "name": n, "group": "", "kind": "part", "vol_cm3": v, "bbox_mm": bb}   # noqa: E731
+    m = Model(step, tmp_path / "out")
+    m.parts = [part(0, "SOLID", 3.0, [0, 0, 0, 30, 10, 10]), part(1, "SOLID", 1.0, [30, 0, 0, 40, 10, 10]), part(2, "PLATE", 5.0, [90, 0, 0, 100, 50, 10])]
+    (tmp_path / "out").mkdir()
+    m.spec_file.write_text(json.dumps({"name": "r", "links": [{"name": "b", "parts": [7, 8]}], "source": {"file": "old.step", "stamp": "else"},
+        "refs": {"7": part(7, "MOTOR", 4.0, [0, 0, 0, 40, 10, 10]), "8": part(8, "PLATE", 5.0, [90, 0, 0, 100, 50, 10])},
+        "part_mass": {"7": {"kg": 0.4, "est": True}, "8": {"kg": 0.1}}}))
+    m.load_spec()
+    pm = m.spec["part_mass"]
+    assert m.spec["links"][0]["parts"] == [0, 1, 2] and pm["0"]["est"] and [round(pm[k]["kg"], 9) for k in "012"] == [0.3, 0.1, 0.1]
+
+
+def test_an_edit_from_the_editor_opens_as_a_version_and_a_bad_one_leaves_the_file_open(tmp_path):
+    import json
+    import time
+
+    pytest.importorskip("viser")
+    from model_crafter import assembly_edit as ae
+    from model_crafter.app import serve
+
+    step = _assembly_step(tmp_path)
+    c = serve(step, tmp_path / "out", port=0)
+
+    def ready(name):
+        for _ in range(300):
+            if c.loaded and c.model.step.name == name:
+                return
+            time.sleep(0.1)
+        raise AssertionError(c.status)
+
+    ready("asm.step")
+    ids = {p["name"]: p["id"] for p in c.model.parts}
+    c.model.spec["links"] = [{**c.model.spec["links"][0], "name": "base", "parts": [ids["BASE"]]}]
+    c.model.save_spec()
+    before = c.model.spec_file.read_text()
+    edited = tmp_path / "out" / "asm.step.part"
+    ae.edit(str(step), str(tmp_path / "e.step"), {"parts": {str(p["id"]): p["path"] for p in c.model.parts}, "ops": [{"op": "delete", "ids": [ids["SHAFT"]]}]}, log=lambda s: None)
+    (tmp_path / "e.step").replace(edited)
+    c._take_edited(edited)
+    ready("asm.e1.step")
+    for _ in range(100):   # (what changed is worked out just after the file counts as loaded)
+        if c.diff:
+            break
+        time.sleep(0.05)
+    assert c.diff["gone"] == ["SHAFT"] and c.diff["changed"] == [] and c.diff["same"] == 2 and c.model.remap_report["kept"] == 1
+    assert [e["summary"] for e in c._history()] == ["edited in SolidCraft"] and json.loads(before)["links"] == json.loads((tmp_path / "out/steps/asm.e1.before.robot.json").read_text())["links"]
+    now = c.model.spec_file.read_text()
+    edited.write_text("not a STEP")
+    c.loaded = True
+    c._take_edited(edited)
+    for _ in range(300):
+        if c.loaded and "stays open" in c.status:
+            break
+        time.sleep(0.1)
+    assert "stays open" in c.status
+    assert c.loaded and c.model.step.name == "asm.e1.step" and len(c._history()) == 1 and c.model.spec_file.read_text() == now
+
+
 def test_assembly_edits_delete_and_move_on_the_step_itself(tmp_path):
     from model_crafter import assembly_edit as ae
     from model_crafter.step_parts import scan_ocp
@@ -790,3 +944,542 @@ def test_links_from_a_file_with_no_sub_assemblies():
     M.parts = M.parts[:1]
     with pytest.raises(ValueError, match="by hand"):
         links_from_subs(M())
+
+
+def test_the_solidcraft_views_changes_become_edits_and_its_parts_are_found_again(tmp_path):
+    """What was changed in the page's SolidCraft view (design.py): a part's file, moves, a deletion, a new part -> the next STEP version;
+    the design's placements are found again on that version's parts, numbered anew."""
+    pytest.importorskip("OCP")
+    from types import SimpleNamespace
+
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.gp import gp_Pnt
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TopLoc import TopLoc_Location
+
+    from model_crafter import design, solidcraft
+    from model_crafter.assembly_edit import _empty, _one, _write, edit
+    from model_crafter.step_parts import scan_ocp
+
+    box = lambda x, y, z, dx, dy, dz: BRepPrimAPI_MakeBox(gp_Pnt(x, y, z), dx, dy, dz).Shape()  # noqa: E731
+    doc, st = _empty()
+    top = st.NewShape()
+    TDataStd_Name.Set_s(top, TCollection_ExtendedString("TOP"))
+    for name, sh in (("A", box(0, 0, 0, 10, 10, 10)), ("B", box(50, 0, 0, 20, 10, 10)), ("C", box(100, 0, 0, 30, 10, 10)), ("D", box(150, 0, 0, 40, 10, 10))):
+        lab = st.AddShape(_one([sh]), False)
+        TDataStd_Name.Set_s(lab, TCollection_ExtendedString(name))
+        TDataStd_Name.Set_s(st.AddComponent(top, lab, TopLoc_Location()), TCollection_ExtendedString(name))
+    st.UpdateAssemblies()
+    src = tmp_path / "a.step"
+    _write(doc, str(src))
+
+    def model(step, out):
+        info = scan_ocp(step, tmp_path / out)
+        parts = info["parts"] if isinstance(info, dict) else info
+        return SimpleNamespace(parts=parts, step=step, out=tmp_path, part=lambda i: next(p for p in parts if p["id"] == i),
+                               meshes=lambda: SimpleNamespace(files=[]))
+
+    m = model(src, "c1")
+    ids = {p["name"]: p["id"] for p in m.parts}
+    bodies = [{"name": p["name"], "path": [2, 10 + p["id"]], "bbox": p["bbox_mm"], "volume_mm3": p["vol_cm3"] * 1e3} for p in m.parts]
+    paths, missing = design.placements(m, bodies)
+    assert not missing and paths[ids["A"]] == [2, 10 + ids["A"]]
+
+    steps = tmp_path / "steps"
+    steps.mkdir()
+
+    def write(name, sh):
+        w = STEPControl_Writer()
+        w.Transfer(sh, STEPControl_AsIs)
+        w.Write(str(steps / name))
+        return str(steps / name)
+
+    change = {"changed": [{"id": ids["A"], "step": write("a.step", box(0, 0, 0, 10, 10, 5))}],
+              "moved": [{"id": ids["B"], "matrix": [[1, 0, 0, 0], [0, 1, 0, 7], [0, 0, 1, 0]]}],
+              "deleted": [ids["C"]],
+              "added": [{"name": "Body1", "step": write("n.step", box(0, 60, 0, 5, 5, 5)), "path": ["root:Body1"], "bbox": [0, 60, 0, 5, 65, 5], "volume_mm3": 125}]}
+    ops = design.ops(m, change)
+    assert [o["op"] for o in ops] == ["delete", "move", "reshape", "insert"]
+    dest = steps / "a.e1.step"
+    res = edit(str(src), str(dest), {"parts": {str(p["id"]): p["path"] for p in m.parts}, "ops": ops}, log=lambda s: None)
+    after = model(dest, "c2")
+    now = {p["name"]: p for p in after.parts}
+    assert set(now) == {"A", "B", "D", "Body1"}
+    assert now["A"]["vol_cm3"] == pytest.approx(0.5) and now["B"]["bbox_mm"][1] == pytest.approx(7, abs=0.01)
+    new = design.bodies_after(m, bodies, paths, change, res)
+    paths2, missing2 = design.placements(after, new)
+    assert not missing2
+    assert {n: paths2[p["id"]] for n, p in now.items()} == {"A": paths[ids["A"]], "B": paths[ids["B"]], "D": paths[ids["D"]], "Body1": ["root:Body1"]}
+
+    # the design kept with a STEP is found for that STEP only
+    (tmp_path / "x.sc").write_bytes(b"sc")
+    design.keep(after, tmp_path / "x.sc", new)
+    assert design.find(after)["bodies"] == new and design.find(m) is None
+    dest.write_bytes(dest.read_bytes() + b"\n")
+    assert design.find(after) is None
+
+    for bad in ({"changed": [{"id": ids["A"], "step": str(src)}]},                     # a file the page did not send
+                {"moved": [{"id": 999, "matrix": np.eye(4)[:3].tolist()}]},            # a part of another file
+                {"deleted": [ids["A"]], "moved": [{"id": ids["A"], "matrix": np.eye(4)[:3].tolist()}]}):
+        with pytest.raises(ValueError):
+            design.ops(m, bad)
+    with pytest.raises(RuntimeError, match="mirrored"):
+        edit(str(src), str(steps / "m.step"), {"parts": {str(p["id"]): p["path"] for p in m.parts},
+             "ops": [{"op": "move", "ids": [ids["B"]], "matrix": [[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]}]}, log=lambda s: None)
+    # a sub-assembly placed twice shows the same placement ids twice: told apart by the whole path
+    two = [{"id": 1, "name": "P", "bbox_mm": [0, 0, 0, 1, 1, 1], "vol_cm3": 0.001}, {"id": 2, "name": "P", "bbox_mm": [50, 0, 0, 51, 1, 1], "vol_cm3": 0.001}]
+    got, _ = solidcraft.match(two, [{"name": "P", "path": [a, 9], "bbox": q["bbox_mm"], "volume_mm3": 1.0} for a, q in zip((3, 4), two)])
+    assert got[1][1] == [3, 9] and got[2][1] == [4, 9]
+    # equal names renumbered by an editor, and a screw of 18.26 mm³ that our list rounds to 18: still found, by place and volume
+    got, _ = solidcraft.match([{"id": 1, "name": "KM3-7", "bbox_mm": [0, 0, 0, 6, 2, 6], "vol_cm3": 0.018}], [{"name": "KM3-8", "path": [1], "bbox": [0, 0, 0, 6, 2, 6], "volume_mm3": 18.26}])
+    assert got[1][1] == [1]
+
+
+def test_an_edited_part_used_many_times_goes_on_sharing_one_shape(tmp_path):
+    """Four copies of a part (one turned) come back changed, each as a file in the world (the FreeCAD view): the same change is one
+    definition again; a copy cut across instead of along, which leaves volume, area and centre as they were, gets its own."""
+    pytest.importorskip("OCP")
+    import math
+
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TopLoc import TopLoc_Location
+
+    from model_crafter.assembly_edit import _empty, _one, _write, edit
+    from model_crafter.step_parts import scan_ocp
+
+    def at(k):
+        t, turn = gp_Trsf(), gp_Trsf()
+        t.SetTranslation(gp_Vec(50 * k, 0, 0))
+        turn.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0)), math.pi / 2 if k == 3 else 0.0)
+        return TopLoc_Location(t.Multiplied(turn))
+
+    block = BRepPrimAPI_MakeBox(gp_Pnt(-10, -10, 0), 20, 20, 10).Shape()
+    doc, st = _empty()
+    top, lab = st.NewShape(), st.AddShape(_one([block]), False)
+    TDataStd_Name.Set_s(lab, TCollection_ExtendedString("NUT"))
+    for k in range(4):
+        TDataStd_Name.Set_s(st.AddComponent(top, lab, at(k)), TCollection_ExtendedString("NUT"))
+    st.UpdateAssemblies()
+    src, dest = tmp_path / "a.step", tmp_path / "b.step"
+    _write(doc, str(src))
+    parts = scan_ocp(src, tmp_path / "c1", log=lambda s: None)["parts"]
+    along = BRepAlgoAPI_Cut(block, BRepPrimAPI_MakeBox(gp_Pnt(-20, -2, 5), 40, 4, 10).Shape()).Shape()
+    across = BRepAlgoAPI_Cut(block, BRepPrimAPI_MakeBox(gp_Pnt(-2, -20, 5), 4, 40, 10).Shape()).Shape()
+    files = {}
+    for p in parts:
+        k = round((p["bbox_mm"][0] + p["bbox_mm"][3]) / 100)
+        w = STEPControl_Writer()
+        w.Transfer((across if k == 1 else along).Moved(at(k)), STEPControl_AsIs)
+        files[p["id"]] = str(tmp_path / f"n{k}.step")
+        w.Write(files[p["id"]])
+    res = edit(str(src), str(dest), {"parts": {str(p["id"]): p["path"] for p in parts}, "ops": [{"op": "reshape", "files": files}]}, log=lambda s: None)
+    assert sorted(res["replaced"]) == sorted(files)
+    text = dest.read_text()
+    assert text.count("PRODUCT('NUT'") == 2 and text.count("MANIFOLD_SOLID_BREP(") == 2
+    assert "PCURVE(" not in text   # (they made the file more than twice as big, and bigger with every edit)
+    after = scan_ocp(dest, tmp_path / "c2", log=lambda s: None)["parts"]
+    assert len(after) == 4 and all(p["vol_cm3"] == pytest.approx(3.6, abs=2e-3) for p in after)
+    boxes = lambda ps: sorted([round(v) + 0 for v in p["bbox_mm"]] for p in ps)   # noqa: E731
+    assert boxes(after) == boxes(parts)
+
+
+def test_the_freecad_view_is_served_isolated_and_its_parts_checked(tmp_path, monkeypatch):
+    from model_crafter import app, design
+
+    good = {"name": "A", "path": ["Robot", "A"], "bbox": [0, 0, 0, 1, 1, 1], "volume_mm3": 1}
+    assert design.clean_bodies([good])[0]["path"] == ["Robot", "A"]
+    for bad in ({**good, "bbox": [0, 0, 0]}, {**good, "path": []}, {**good, "volume_mm3": float("nan")}):
+        with pytest.raises(ValueError):
+            design.clean_bodies([bad])
+    monkeypatch.setenv("FREECAD_WEB", str(tmp_path))
+    monkeypatch.setattr(app, "REPO", tmp_path)
+    assert app.freecad_web() is None
+    (tmp_path / "freecad-gui.html").write_text("<head></head>")
+    assert app.freecad_web() == tmp_path
+    assert app.ISOLATED["Document-Isolation-Policy"] == "isolate-and-require-corp"
+
+
+def test_an_editor_installed_while_the_page_runs_is_served_without_a_restart(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    from model_crafter import app
+
+    monkeypatch.setenv("FREECAD_WEB", str(tmp_path))
+    monkeypatch.setattr(app, "REPO", tmp_path)
+    ui = app._webui_class()(title="t", panel=app.WEB / "panel.html", static=app.WEB, host="127.0.0.1", port=0, panel_width=540)
+    ui.mounts = {"/freecad/": app.freecad_web}
+    ui.start()
+    try:
+        with pytest.raises(HTTPError):
+            urlopen(ui.url + "/freecad/", timeout=5)
+        (tmp_path / "freecad-gui.html").write_text("<html><head></head></html>")
+        with urlopen(ui.url + "/freecad/", timeout=5) as r:
+            assert r.status == 200 and r.headers["Document-Isolation-Policy"] == "isolate-and-require-corp"
+        for path in ("/", "/viser/"):   # (the page and the 3D view in it, for a browser that isolates only whole pages)
+            with urlopen(ui.url + path, timeout=5) as r:
+                assert r.status == 200 and r.headers["Cross-Origin-Embedder-Policy"] == "credentialless" and b"<html" in r.read().lower()
+    finally:
+        ui.stop()
+
+
+# ---------------------------------------------------------------- the audit of 2026-12-29
+def _boxes(tmp_path, name="a.step", dx=30.0):
+    """An assembly: a plate and one screw placed three times, turned."""
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TopLoc import TopLoc_Location
+
+    from model_crafter import assembly_edit as ae
+
+    doc, st = ae._empty()
+    called = lambda lab, n: TDataStd_Name.Set_s(lab, TCollection_ExtendedString(n))   # noqa: E731
+    top = st.NewShape()
+    called(top, "TOP")
+    plate, screw = st.AddShape(BRepPrimAPI_MakeBox(80.0, 60.0, 5.0).Shape(), False), st.AddShape(BRepPrimAPI_MakeCylinder(3.0, 12.0).Shape(), False)
+    called(plate, "PLATE"), called(screw, "SCREW")
+    st.AddComponent(top, plate, TopLoc_Location())
+    for k in range(3):
+        st.AddComponent(top, screw, TopLoc_Location(ae._trsf([10 + dx * k, 20, 5], {"axis": [1, 0, 0], "deg": 30.0 * k})))
+    st.UpdateAssemblies()
+    ae._write(doc, str(tmp_path / name))
+    return tmp_path / name
+
+
+def test_a_repeated_part_is_meshed_once_and_stands_right(tmp_path):
+    pytest.importorskip("OCP")
+    from model_crafter.step_mass import props
+    from model_crafter.assembly_edit import _doc
+    from model_crafter.step_parts import scan_ocp, xcaf_leaves
+
+    f = _boxes(tmp_path)
+    info = scan_ocp(f, tmp_path / "c", log=lambda s: None)
+    z = np.load(tmp_path / "c" / "meshes.npz")
+    _d, st = _doc(str(f))
+    for p, (_n, _g, sh, _c) in zip(info["parts"], xcaf_leaves(st), strict=True):
+        e = props(sh)
+        assert np.allclose(p["exact"]["com_mm"], e["com_mm"], atol=1e-6) and np.allclose(p["exact"]["I_mm5"], e["I_mm5"], rtol=1e-6, atol=1e-3)
+        v = z[f"v{p['id']}"] * 1e3
+        bb = np.array(p["bbox_mm"])
+        assert (v.min(0) >= bb[:3] - 0.2).all() and (v.max(0) <= bb[3:] + 0.2).all() and np.abs(v.mean(0) - e["com_mm"]).max() < 2.0
+
+
+def test_the_worker_edits_from_memory_and_survives_a_stop(tmp_path):
+    pytest.importorskip("OCP")
+    import json
+
+    from model_crafter.worker import Worker
+
+    w, f = Worker(), _boxes(tmp_path)
+    try:
+        w.run({"do": "scan", "step": str(f), "out": str(tmp_path / "c")})
+        parts = json.loads((tmp_path / "c" / "parts.json").read_text())["parts"]
+        assert (tmp_path / "c" / "colors.json").is_file()
+        job = {"parts": {str(p["id"]): p["path"] for p in parts}, "ops": [{"op": "delete", "ids": [parts[1]["id"]]}]}
+        with pytest.raises(RuntimeError, match="unknown edit"):   # (an edit that fails leaves nothing of itself in memory)
+            w.run({"do": "edit", "step": str(f), "out": str(tmp_path / "x.step"), "job": {**job, "ops": [*job["ops"], {"op": "no"}]}})
+        w.run({"do": "scan", "step": str(f), "out": str(tmp_path / "c")})
+        first = w.p
+        first.kill()
+        first.wait()
+        assert w.run({"do": "edit", "step": str(f), "out": str(tmp_path / "b.step"), "job": job})["deleted"] == [parts[1]["id"]]
+        assert w.p is not first
+        w.run({"do": "scan", "step": str(tmp_path / "b.step"), "out": str(tmp_path / "d")})
+        assert len(json.loads((tmp_path / "d" / "parts.json").read_text())["parts"]) == len(parts) - 1
+    finally:
+        w.close()
+
+
+def _page(tmp_path, monkeypatch, key=""):
+    """The server on a small assembly, and what asks it."""
+    import json
+    import time
+    from urllib.request import Request, urlopen
+
+    from model_crafter import app
+    from model_crafter.model import Model
+
+    c = app.Crafter(Model(_boxes(tmp_path), tmp_path / "out"), port=0)
+    c.ui.key = key
+    c.ui.start()
+
+    def ask(path, body=None, **head):
+        head = {**({"X-Webui-Token": c.ui.token, "Content-Type": "application/json"} if body is not None else {}), **head}
+        with urlopen(Request(c.ui.url + path, json.dumps(body).encode() if body is not None else None, head), timeout=20) as r:
+            return r.status, r.headers, r.read()
+
+    def settled(s=60):
+        t = time.time()
+        while c.busy or not c.loaded:
+            assert time.time() - t < s, c.status
+            time.sleep(0.05)
+    return c, ask, settled
+
+
+def test_the_page_is_told_how_much_memory_is_free(tmp_path, monkeypatch):
+    """The SolidCraft view is started ahead of the click only when there is room; not known is said as null, not as plenty."""
+    pytest.importorskip("OCP")
+    import json
+
+    from model_crafter import freecad_native
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    try:
+        settled()
+        for gb, said in ((7.26, 7.3), (None, None)):
+            monkeypatch.setattr(freecad_native, "room", lambda gb=gb: gb)
+            assert json.loads(ask("/api/room")[2]) == {"gb": said}
+    finally:
+        c.ui.stop()
+
+
+def test_one_thing_at_a_time_and_a_bad_file_leaves_the_open_one(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    import json
+    from urllib.error import HTTPError
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    try:
+        settled()
+        other = _boxes(tmp_path, "b.step", dx=20.0)
+        n = len(c.model.parts)
+        ask("/api/edit", {"ops": [{"op": "move", "ids": [1], "translate": [0, 0, 3]}]})
+        for path, body in (("/api/open", {"path": str(other)}), ("/api/edit_undo", {}), ("/api/edit", {"ops": [{"op": "delete", "ids": [1]}]}), ("/api/export", {})):
+            with pytest.raises(HTTPError):   # (each would have written its robot over the edit's)
+                ask(path, body)
+        settled()
+        assert c.model.step.name == "a.e1.step" and len(c.model.parts) == n
+        bad = tmp_path / "bad.step"
+        bad.write_text("not a STEP file")
+        before = (tmp_path / "out" / "robot.json").read_text()
+        ask("/api/open", {"path": str(bad)})
+        settled()
+        assert c.model.step.name == "a.e1.step" and "stays open" in c.status
+        assert json.loads((tmp_path / "out" / "robot.json").read_text())["source"] == json.loads(before)["source"]
+        assert json.loads(ask("/api/state")[2])["loaded"]
+        ask("/api/edit_undo", {})
+        settled()
+        assert c.model.step.name == "a.step" and not c._history()
+    finally:
+        c.ui.stop()
+
+
+def test_only_the_views_own_files_are_removed_after_an_edit(tmp_path):
+    from types import SimpleNamespace
+
+    from model_crafter.app import Crafter
+
+    steps = tmp_path / "out" / "steps"
+    steps.mkdir(parents=True)
+    sent, kept, mine = steps / "view-3-20261229-101500.step", steps / "gear-20261229-101500.step", tmp_path / "view-3-20261229-101500.step"
+    for f in (sent, kept, mine):
+        f.write_text("x")
+    Crafter._drop_sent(SimpleNamespace(model=SimpleNamespace(out=tmp_path / "out")), [str(sent), str(kept), str(mine), str(steps / ".." / ".." / mine.name)])
+    assert not sent.exists() and kept.exists() and mine.exists()
+
+
+def test_a_file_saved_twice_in_a_second_is_read_again(tmp_path):
+    pytest.importorskip("OCP")
+    import os
+
+    from model_crafter.model import Model
+
+    f = _boxes(tmp_path)
+    os.utime(f, ns=(1_700_000_000_100_000_000,) * 2)
+    a = Model(f, tmp_path / "out")
+    a.load(log=lambda s: None)
+    _boxes(tmp_path, dx=20.0)
+    os.utime(f, ns=(1_700_000_000_900_000_000,) * 2)
+    b = Model(f, tmp_path / "out")
+    b.load(log=lambda s: None)
+    assert a.cache == b.cache and a.parts[-1]["bbox_mm"] != b.parts[-1]["bbox_mm"]
+    (b.cache / "parts.json").write_text('{"parts": [')   # (a scan cut short, as by a crash)
+    d = Model(f, tmp_path / "out")
+    d.load(log=lambda s: None)
+    assert len(d.parts) == len(b.parts)
+
+
+def test_the_key_is_asked_from_other_machines_only(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    from http.client import HTTPConnection
+    from urllib.error import HTTPError
+
+    from model_crafter import app
+
+    assert app.is_local("127.0.0.1") and app.is_local("localhost") and app.is_local("::1") and not app.is_local("0.0.0.0") and not app.is_local("192.168.1.4")
+    c, ask, settled = _page(tmp_path, monkeypatch, key="k3y")
+    try:
+        for path in ("/", "/api/state", "/viser/", "/static/panel.js", "/?key=wrong"):
+            with pytest.raises(HTTPError) as e:
+                ask(path)
+            assert e.value.code == 401 and c.ui.token.encode() not in e.value.read()
+        with pytest.raises(HTTPError):
+            ask("/api/view", {"op": "clear"})
+        con = HTTPConnection("127.0.0.1", c.ui.port, timeout=5)
+        con.request("GET", "/?key=k3y")
+        r = con.getresponse()
+        cookie = r.getheader("Set-Cookie")
+        assert r.status == 303 and "HttpOnly" in cookie and "SameSite=Strict" in cookie
+        assert ask("/", Cookie=cookie.split(";")[0])[0] == 200
+        settled()
+    finally:
+        c.ui.stop()
+
+
+def test_an_editors_files_are_sent_once(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from model_crafter import app
+
+    monkeypatch.setenv("FREECAD_WEB", str(tmp_path))
+    (tmp_path / "freecad-gui.html").write_text("<html><head></head></html>")
+    (tmp_path / "big.js").write_text("1")
+    ui = app._webui_class()(title="t", panel=app.WEB / "panel.html", static=app.WEB, host="127.0.0.1", port=0, panel_width=540)
+    ui.mounts = {"/freecad/": app.freecad_web}
+    ui.start()
+    try:
+        with urlopen(ui.url + "/freecad/big.js", timeout=5) as r:
+            tag = r.headers["ETag"]
+        with pytest.raises(HTTPError) as e:
+            urlopen(Request(ui.url + "/freecad/big.js", headers={"If-None-Match": tag}), timeout=5)
+        assert e.value.code == 304
+        (tmp_path / "big.js").write_text("22")
+        with urlopen(Request(ui.url + "/freecad/big.js", headers={"If-None-Match": tag}), timeout=5) as r:
+            assert r.read() == b"22"
+    finally:
+        ui.stop()
+
+
+# ---------------------------------------------------------------- FreeCAD on this machine
+def _frame(op, d, mask=b"\x01\x02\x03\x04"):
+    n = len(d)
+    head = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else b"\xfe" + n.to_bytes(2, "big") if n < 65536 else b"\xff" + n.to_bytes(8, "big"))
+    return head + mask + bytes(x ^ mask[i % 4] for i, x in enumerate(d))
+
+
+def test_the_screen_is_joined_only_from_this_page(tmp_path, monkeypatch):
+    import socket
+
+    from model_crafter import app, freecad_native
+
+    ours, theirs = socket.socketpair()
+    monkeypatch.setattr(freecad_native.NATIVE, "screen", lambda: theirs)
+    ui = app._webui_class()(title="t", panel=app.WEB / "panel.html", static=app.WEB, host="127.0.0.1", port=0, panel_width=540)
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core" / "rfb.js").write_text("export default 1")
+    ui.mounts = {"/freecad-native/": lambda: tmp_path}
+    ui.start()
+
+    def ask(origin):
+        s = socket.create_connection(("127.0.0.1", ui.port), timeout=5)
+        s.sendall(("GET /freecad-native/ws HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n%s\r\n" % (ui.port, f"Origin: {origin}\r\n" if origin else "")).encode())
+        f = s.makefile("rb")
+        line, head = f.readline(), {}
+        while (x := f.readline().strip()):
+            k, _, v = x.decode().partition(": ")
+            head[k] = v
+        return s, f, line, head
+    try:
+        for bad in ("http://evil.example", None):
+            s, _f, line, _h = ask(bad)
+            assert b" 403 " in line
+            s.close()
+        s, f, line, head = ask(ui.url)
+        assert b" 101 " in line and head["Sec-WebSocket-Accept"] == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="   # (the standard's own example)
+        ours.settimeout(5)
+        for d in (b"RFB 003.008\n", b"x" * 300, bytes(range(256)) * 400):
+            s.sendall(_frame(2, d))
+            got = b""
+            while len(got) < len(d):
+                got += ours.recv(1 << 20)
+            assert got == d
+            ours.sendall(d)
+            back = b""
+            while len(back) < len(d):
+                b = f.read(2)
+                n = b[1] if b[1] < 126 else int.from_bytes(f.read(2 if b[1] == 126 else 8), "big")
+                assert b[0] == 0x82
+                back += f.read(n)
+            assert back == d
+        s.sendall(_frame(9, b"hi"))
+        assert f.read(4) == b"\x8a\x02hi"
+        s.close()
+        f.close()
+        assert ours.recv(1) == b""   # (the page gone: the screen's end is closed)
+    finally:
+        ui.stop()
+
+
+def test_the_page_can_call_the_views_functions_only(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    import json
+    from urllib.error import HTTPError
+
+    from model_crafter import freecad_native as fn
+
+    said = []
+    monkeypatch.setattr(fn.NATIVE, "call", lambda f, a: said.append((f, a)) or 1)
+    monkeypatch.setattr(fn, "room", lambda: 1.2)
+    started = []
+    monkeypatch.setattr(fn.NATIVE, "start", lambda size: started.append(size) or True)
+    monkeypatch.delenv("MC_FREECAD_CHECK", raising=False)
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    try:
+        settled()
+        for f in ("check", "_now", "exec", "os"):
+            with pytest.raises(HTTPError):
+                ask("/api/freecad", {"fn": f, "args": {"code": "1"}})
+        assert json.loads(ask("/api/freecad", {"fn": "tick"})[2]) == {"value": 1}
+        ask("/api/freecad", {"fn": "open", "args": {"path": "/etc/passwd"}})
+        assert said == [("tick", {}), ("open", {"path": str(c.model.step)})]
+        assert json.loads(ask("/api/freecad_start", {"width": 900, "height": 700})[2])["little"] == 1.2 and not started   # (little memory: asked first)
+        ask("/api/freecad_start", {"width": 900, "height": 700, "force": True})
+        assert started == [(900, 700)]
+        fn.NATIVE.dir = tmp_path / "mc"
+        fn.NATIVE.dir.mkdir()
+        (fn.NATIVE.dir / "part-0.step").write_text("a part")
+        assert ask(f"/api/freecad_file?path={fn.NATIVE.dir}/part-0.step")[2] == b"a part"
+        for bad in ("/etc/passwd", f"{fn.NATIVE.dir}/../a.step", ""):
+            with pytest.raises(HTTPError):
+                ask(f"/api/freecad_file?path={bad}")
+    finally:
+        fn.NATIVE.dir = None
+        c.ui.stop()
+
+
+def test_freecad_on_this_machine_opens_edits_and_is_gone_after(tmp_path, monkeypatch):
+    from model_crafter import freecad_native as fn
+
+    if fn.folder() is None:
+        pytest.skip("FreeCAD is not installed here (tools/get_freecad_native.py)")
+    if (fn.room() or 9) < 2:
+        pytest.skip("too little memory for FreeCAD")
+    f = _boxes(tmp_path)
+    before = f.read_bytes()
+    N = fn.Native()
+    try:
+        assert N.call.__self__ is N and N.start((900, 700)) and not N.start((900, 700))
+        d = N.dir
+        assert (d.stat().st_mode & 0o777) == 0o700 and N.call("again", {"path": str(f)}) == {}
+        parts = N.call("open", {"path": str(f)})
+        assert len(parts) == 4 and f.read_bytes() == before   # (the robot's own file: read, not removed)
+        with N.screen() as s:
+            assert s.recv(12).startswith(b"RFB 003")
+        key = ".".join(next(p for p in parts if p["name"] == "PLATE")["path"]) + "."
+        assert N.call("edit", {"key": key}) == 1
+        with pytest.raises(RuntimeError, match="unknown request"):
+            N.call("os")
+        assert len(N.call("again", {"path": str(f)})["parts"]) == 4 and N.call("again", {"path": "/other.step"})["other"] == "a.step"
+    finally:
+        N.stop()
+    assert not d.exists() and not N.running

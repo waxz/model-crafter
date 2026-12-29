@@ -56,7 +56,9 @@ def main(argv=None) -> int:
         return 2
     parts = json.loads(Path(a[1]).read_text())["parts"]
     res = read(a[0], parts)
-    Path(a[2]).write_text(json.dumps(res))
+    from model_crafter.step_parts import write_atomic
+
+    write_atomic(Path(a[2]), json.dumps(res))
     print(f"RESULT {json.dumps({'parts': len(res['parts']), 'of': len(parts), 'seconds': res['seconds']})}")
     return 0
 

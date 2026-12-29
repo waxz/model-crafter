@@ -24,7 +24,21 @@ what a click there changed (events "view" and "picked").
     GET  /api/edits              the edits made (steps/edits.json)
     POST /api/upload             {name, index, count, data: base64}: an edited STEP in chunks; the last one opens it
     POST /api/open               {path}: a STEP on this computer opened instead (SolidCraft's desktop app saved it)
+    GET  /api/design             the STEP as a SolidCraft design, for the page's SolidCraft view (design.py): its state, each part's placement
+    POST /api/design             make it (SolidCraft's command line, once a STEP) -> event "design" as it goes
+    GET  /api/design_file        the design (.sc)
+    GET  /api/room               the memory free, GB (is there room to open the SolidCraft view ahead of the click?)
+    POST /api/design_sync        {path, changed, moved, deleted, added}: what was changed in the view, put into the next STEP version
+    POST /api/design_save        {path, index, count, data: base64}: the design as it is in the view, kept with the STEP open now
     GET  /solidcraft/...         SolidCraft's web editor (vendor/solidcraft-web, or $SOLIDCRAFT_WEB), on this port
+    GET  /freecad/...            FreeCAD in the browser (vendor/freecad-web, or $FREECAD_WEB), on this port, for the page's FreeCAD view
+    GET  /freecad-native/...     the window of the FreeCAD that runs on this machine (freecad_native.py), for the same view: its page, noVNC, /ws
+    POST /api/freecad_start      {width, height, force}: that FreeCAD started, if it is not running (little: too little memory is left; force: all the same)
+    POST /api/warm               the open STEP read ahead of an edit
+    POST /api/freecad            {fn, args}: a function of web/freecad_view.py in it
+    GET  /api/freecad_file       ?path: a changed part it wrote
+    GET  /api/step_file          the open STEP itself, for that view
+    POST /api/view_match         {path, bodies}: which of the robot's parts each part in that view is
 
 The round trip: the STEP edited in SolidCraft and saved, then opened here (uploaded, opened by its path, or saved over the open
 file: it is watched); the robot's links keep their parts (matched by name, volume and place: model.remap_parts) -> event "reloaded".
@@ -32,23 +46,27 @@ file: it is watched); the robot's links keep their parts (matched by name, volum
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
 import re
-import subprocess
-import sys
+import secrets
 import threading
 import time
 import traceback
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 
+from model_crafter import design as dsg
 from model_crafter import export as ex
-from model_crafter import solidcraft
-from model_crafter.model import Model, auto_joints, clean_build, clean_correction, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, links_from_subs, materials, new_joint, part_category, part_mass_model
+from model_crafter import freecad_native, solidcraft
+from model_crafter.model import Model, auto_joints, clean_build, clean_correction, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, given_masses, links_from_subs, materials, new_joint, part_category, part_mass_model, parts_diff
+from model_crafter.step_parts import write_atomic
+from model_crafter.worker import WORKER
 
 WEB = Path(__file__).resolve().parent / "web"
 REPO = Path(__file__).resolve().parents[2]
@@ -62,15 +80,99 @@ def solidcraft_web() -> Path | None:
     return None
 
 
+def freecad_web() -> Path | None:
+    """freecad-web's files (a folder with freecad-gui.html): $FREECAD_WEB, or this repository's vendor/freecad-web."""
+    for d in (os.environ.get("FREECAD_WEB"), REPO / "vendor" / "freecad-web"):
+        if d and (Path(d) / "freecad-gui.html").is_file():
+            return Path(d)
+    return None
+
+
+# FreeCAD needs shared memory, so its frame is isolated on its own (Chrome, Edge). A browser that cannot do that for one frame (Claude's
+# browser pane) isolates the whole page: then the page and every frame and worker in it must say so (PAGE), viser's and SolidCraft's too
+ISOLATED = {"Document-Isolation-Policy": "isolate-and-require-corp", "Cross-Origin-Opener-Policy": "same-origin",
+            "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "same-origin"}
+
+
+PAGE = {"Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "credentialless", "Cross-Origin-Resource-Policy": "same-origin"}
+
+
+FREECAD_DOES = {"open", "again", "tick", "select", "show", "fit", "copies", "edit", "changes", "settle", "pose_on", "pose", "pose_off"}   # (of web/freecad_view.py, for the page)
+
+
+def ws_accept(key: str) -> str:
+    return base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()  # noqa: S324  (the websocket standard's)
+
+
+def ws_pipe(sock, rfile, up) -> None:
+    """A websocket (its handshake done; frames read from rfile) and a plain socket, joined: binary frames there, bytes here."""
+    import socket
+
+    sock.settimeout(None)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    lock = threading.Lock()
+
+    def put(op: int, d: bytes) -> None:
+        n = len(d)
+        head = bytes([0x80 | op]) + (bytes([n]) if n < 126 else b"\x7e" + n.to_bytes(2, "big") if n < 65536 else b"\x7f" + n.to_bytes(8, "big"))
+        with lock:
+            sock.sendall(head + d)
+
+    def down() -> None:
+        try:
+            while d := up.recv(1 << 18):
+                put(2, d)
+            put(8, b"\x03\xe8")
+        except OSError:
+            pass
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    t = threading.Thread(target=down, daemon=True)
+    t.start()
+    try:
+        while len(b := rfile.read(2)) == 2:
+            op, n = b[0] & 15, b[1] & 127
+            if n > 125:
+                n = int.from_bytes(rfile.read(2 if n == 126 else 8), "big")
+            if not b[1] & 128 or n > 1 << 24:   # (a browser masks every frame; none is this big)
+                break
+            m, d = rfile.read(4), rfile.read(n)
+            if len(d) < n:
+                break
+            if n:
+                k = (m * (n // 4 + 1))[:n]
+                d = (int.from_bytes(d, "big") ^ int.from_bytes(k, "big")).to_bytes(n, "big")
+            if op == 8:
+                break
+            if op == 9:
+                put(10, d)
+            elif op in (0, 1, 2):
+                up.sendall(d)
+    except OSError:
+        pass
+    finally:
+        try:
+            up.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        t.join(5)
+        up.close()
+
+
 def _webui_class():
     """viser-webui's WebUI, also serving folders under a URL prefix, streamed (SolidCraft's editor: a 280 MB wasm)."""
+    from http.client import HTTPConnection
     from http.server import ThreadingHTTPServer
 
     from viser_webui import WebUI
     from viser_webui import server as vs
 
     class UI(WebUI):
-        mounts: dict = {}
+        key: str = ""   # asked for when the page can be reached from other machines (serve)
+        mounts: dict = {}   # URL prefix -> what finds its folder now, or None (so an editor installed while this runs is there)
 
         def start(self):
             mounts = self.mounts
@@ -80,25 +182,131 @@ def _webui_class():
 
                 def do_GET(h):  # noqa: N805
                     path = urlparse(h.path).path
-                    for prefix, root in mounts.items():
+                    for prefix, find in mounts.items():
+                        if not path.startswith(prefix.rstrip("/")) or not (root := find()):
+                            continue
                         if path == prefix.rstrip("/"):
                             return h._send(301, b"", "text/plain", {"Location": prefix})
                         if path.startswith(prefix):
                             if not h._guard():
                                 return None
-                            return h._stream(root, unquote(path[len(prefix):]) or "index.html")
+                            rel = unquote(path[len(prefix):])
+                            if prefix == "/freecad-native/":
+                                return h._native(root, rel)
+                            if prefix == "/freecad/":
+                                return h._freecad(root, rel)
+                            return h._stream(root, rel or "index.html", PAGE)
+                    if path in ("/", "/index.html"):
+                        return h._send(200, h.ui.page(), "text/html; charset=utf-8", PAGE) if h._guard() else None
                     return super().do_GET()
 
-                def _stream(h, root: Path, rel: str):  # noqa: N805
+                def _proxy(h):  # noqa: N805
+                    """viser's files with PAGE's headers (its websocket as it was)."""
+                    if h.headers.get("Upgrade", "").lower() == "websocket":
+                        return super()._proxy()
+                    at = f"127.0.0.1:{h.ui.viser.get_port()}"
+                    ask = {k: v for k, v in h.headers.items() if k.lower() not in ("host", "connection", "x-viser-webui-proxy")}
+                    con = HTTPConnection(at, timeout=20)
+                    try:
+                        con.request("GET", h.path[len("/viser"):] or "/", headers={**ask, "Host": at, "X-Viser-Webui-Proxy": h.ui.secret, "Connection": "close"})
+                        r = con.getresponse()
+                        body = r.read()
+                    except OSError as e:
+                        return h._send(502, f"3D view unavailable: {e}".encode(), "text/plain")
+                    finally:
+                        con.close()
+                    h.send_response(r.status)
+                    for k, v in r.getheaders():
+                        if k.lower() not in ("connection", "transfer-encoding", "content-length", "date", "server"):
+                            h.send_header(k, v)
+                    for k, v in {**PAGE, "Content-Length": str(len(body))}.items():
+                        h.send_header(k, v)
+                    h.end_headers()
+                    h.wfile.write(body)
+                    return None
+
+                def _guard(h, post=False):  # noqa: N805
+                    """The key too, when there is one: once in the address (?key=...), then in a cookie the page's scripts cannot read."""
+                    if h.ui.key:
+                        name = f"mc_key_{h.ui.port}"
+                        jar = dict(x.strip().split("=", 1) for x in (h.headers.get("Cookie") or "").split(";") if "=" in x)
+                        if not hmac.compare_digest(jar.get(name, "").encode(), h.ui.key.encode()):
+                            h.close_connection = True
+                            u = urlparse(h.path)
+                            typed = (parse_qs(u.query).get("key") or [""])[0]
+                            if h.command == "GET" and u.path == "/" and hmac.compare_digest(typed.encode(), h.ui.key.encode()):
+                                if super()._guard(post):
+                                    h._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": f"{name}={h.ui.key}; Path=/; HttpOnly; SameSite=Strict"})
+                                return False
+                            h._send(401, b"This model-crafter asks for its key: open the address it printed when it was started (...?key=...).", "text/plain; charset=utf-8")
+                            return False
+                    return super()._guard(post)
+
+                def _native(h, root: Path, rel: str):  # noqa: N805
+                    if rel == "ws":
+                        return h._screen()
+                    if rel == "":
+                        return h._send(200, (WEB / "freecad_native.html").read_bytes(), "text/html; charset=utf-8", PAGE)
+                    return h._stream(root, rel.removeprefix("novnc/"), PAGE)
+
+                def _screen(h):  # noqa: N805
+                    """The page's websocket <-> the screen's socket, until one of them closes."""
+                    key = h.headers.get("Sec-WebSocket-Key")
+                    if h.headers.get("Upgrade", "").lower() != "websocket" or not key:
+                        return h._json({"error": "a websocket"}, 400)
+                    if not h.headers.get("Origin"):   # (a page always names itself; _guard has checked that it is this server's)
+                        return h._send(403, b"forbidden", "text/plain")
+                    try:
+                        up = freecad_native.NATIVE.screen()
+                    except RuntimeError as e:
+                        return h._send(503, str(e).encode(), "text/plain; charset=utf-8")
+                    h.close_connection = True
+                    proto = {"Sec-WebSocket-Protocol": "binary"} if "binary" in h.headers.get("Sec-WebSocket-Protocol", "") else {}
+                    h.protocol_version = "HTTP/1.1"
+                    h.send_response(101)
+                    for k, v in {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Accept": ws_accept(key), **proto}.items():
+                        h.send_header(k, v)
+                    h.end_headers()
+                    h.wfile.flush()
+                    ws_pipe(h.connection, h.rfile, up)
+                    return None
+
+                def _freecad(h, root: Path, rel: str):  # noqa: N805
+                    if rel in ("", "freecad-gui.html"):   # its page, with ours beside it (web/freecad_bridge.js) before anything of its own runs
+                        page = (root / "freecad-gui.html").read_text(encoding="utf-8")
+                        bridge = (WEB / "freecad_bridge.js").read_text(encoding="utf-8")
+                        at = page.lower().index("<head>") + 6
+                        return h._send(200, f"{page[:at]}<script>{bridge}</script>{page[at:]}".encode(), "text/html; charset=utf-8", ISOLATED)
+                    if rel == "am/fcweb_git.py":   # (its add-on manager would ask the internet for a git library at every start)
+                        return h._json({"error": "not used here"}, 404)
+                    if rel == "FreeCAD.data.gz":   # (asked for by this name, to be unpacked by the browser: as the project's own server does)
+                        return h._stream(root, rel, ISOLATED, "gzip")
+                    accept = h.headers.get("Accept-Encoding", "")
+                    for ext, enc in ((".br", "br"), (".gz", "gzip")):
+                        if enc in accept and (root / (rel + ext)).is_file():
+                            return h._stream(root, rel, ISOLATED, enc, ext)
+                    return h._stream(root, rel, ISOLATED)
+
+                def _stream(h, root: Path, rel: str, extra: dict | None = None, encoding: str = "", ext: str = ""):  # noqa: N805
                     p = (root / rel).resolve()
-                    if root.resolve() not in p.parents or not p.is_file():
+                    if root.resolve() not in p.parents or not (p.is_file() or ext):
                         return h._json({"error": "not found"}, 404)
                     ctype = "application/wasm" if p.suffix == ".wasm" else (mimetypes.guess_type(str(p))[0] or "application/octet-stream")
-                    h.send_response(200)
+                    p = p.with_name(p.name + ext)
+                    size = p.stat()
+                    tag = f'"{size.st_mtime_ns:x}-{size.st_size:x}{ext}"'   # (asked again at each start, sent only when it changed: 115 MB of FreeCAD)
+                    same = h.headers.get("If-None-Match") == tag
+                    h.send_response(304 if same else 200)
                     h.send_header("Content-Type", ctype)
-                    h.send_header("Content-Length", str(p.stat().st_size))
+                    if not same:
+                        h.send_header("Content-Length", str(size.st_size))
                     h.send_header("Cache-Control", "no-cache")
+                    h.send_header("ETag", tag)
+                    for k, v in ({**(extra or {}), **({"Content-Encoding": encoding} if encoding else {})}).items():
+                        h.send_header(k, v)
                     h.end_headers()
+                    if same:
+                        return None
                     with p.open("rb") as f:
                         while chunk := f.read(1 << 20):
                             h.wfile.write(chunk)
@@ -168,12 +376,18 @@ class Crafter:
         self.model = model
         self.ui = _webui_class()(title="model-crafter", panel=WEB / "panel.html", static=WEB, host=host, port=port,
                         panel_width=540, allowed_hosts=list(allowed_hosts) or None)
-        web = solidcraft_web()
-        self.ui.mounts = {"/solidcraft/": web} if web else {}
+        self.ui.mounts = {"/solidcraft/": solidcraft_web, "/freecad/": freecad_web, "/freecad-native/": freecad_native.novnc}
+        self.ui.viser.gui.configure_theme(show_share_button=False, show_logo=False, dark_mode=True, brand_color=(58, 136, 238))   # (as the page: SolidCraft's look)
+        self.ui.viser.scene.set_background_image(np.full((2, 2, 3), (46, 52, 64), dtype=np.uint8), format="png")
         self.view = _view_class()(_Scene(self.ui.viser), self)
         self.views = Views(self.ui, bounds=self._bounds)
-        self.upload: dict = {}
+        self.uploads: dict = {}   # {a file being sent: its next chunk}
         self.lock = threading.RLock()
+        self.lock_take = threading.Lock()
+        self.lock_busy = threading.Lock()
+        self.busy = "opening the file"   # (what runs that nothing else may run beside: _begin)
+        self.design_job = {"state": "none", "log": ""}
+        self.design_bodies: dict = {}   # {STEP: the bodies of the design open in the page, after its edits}
         self.status = "reading the file…"
         self.loaded = False
         self.job = {"state": "idle"}
@@ -205,8 +419,26 @@ class Crafter:
         self.status = s
         self.ui.publish("status", {"text": s, "loaded": self.loaded})
 
-    def _load(self, model: Model | None = None) -> None:
-        m = model or self.model
+    def _begin(self, what: str) -> None:
+        """Only one of these at a time: opening a file, an edit, an export (each replaces or reads the robot and its files)."""
+        with self.lock_busy:
+            if self.busy:
+                raise self.ApiError(f"{self.busy} is running: try again when it is done")
+            self.busy = what
+
+    def _end(self) -> None:
+        self.busy = ""
+
+    def _load(self, model: Model | None = None, was: list | None = None, now: dict | None = None, had: bool = False, undone: dict | None = None) -> None:
+        try:
+            self._load_it(model, was, now, had, undone)
+        finally:
+            self._end()
+
+    def _load_it(self, model, was, now, had: bool, undone: dict | None) -> None:
+        """was: the parts before an edit made elsewhere (SolidCraft's editor in the page): what it changed is told with "loaded".
+        had: a file is open: it stays open when this one cannot be read. undone: the edit that opening this one takes back."""
+        m, old = model or self.model, self.model
         try:
             m.load(log=lambda s: self._say(s[-200:]))
             with self.lock:
@@ -222,10 +454,29 @@ class Crafter:
             self.draw_tint()
             self.draw_arrows()
             self._say(f"{len(m.parts)} parts")
-            self.ui.publish("loaded", {"report": m.remap_report, "file": m.step.name})
+            self.diff = None
+            if was is not None:
+                d = parts_diff(was, m.parts_with_middles(), now)
+                self.diff = {**d, "file": m.step.name, "given": given_masses(m.spec, [c["id"] for c in d["changed"]])}
+            self.ui.publish("loaded", {"report": m.remap_report, "file": m.step.name, "diff": self.diff})
         except Exception as e:  # noqa: BLE001
-            self.loaded = model is None and self.loaded
-            self._say(f"failed: {e}")
+            why = f"failed: {e}"
+            if had and self.model is old:
+                hist = self._history()
+                if undone:
+                    hist.append(undone)
+                elif hist and hist[-1].get("after") == str(m.step):   # (the edit's file: the robot as it was before the edit)
+                    snap = Path(hist.pop()["robot"])
+                    if snap.is_file():
+                        write_atomic(old.spec_file, snap.read_text(encoding="utf-8"))
+                        old.load_spec()
+                old.save_spec()   # (the open file's robot, as it is in memory)
+                if undone or was is not None or hist:
+                    self._save_history(hist)
+                self.loaded = True
+                why = f"{m.step.name} could not be read, {old.step.name} stays open: {e}"
+                self.ui.publish("loaded", {"report": None, "file": old.step.name, "failed": why})
+            self._say(why)
 
     @staticmethod
     def _file_stamp(p: Path):
@@ -235,75 +486,153 @@ class Crafter:
         except OSError:
             return None
 
-    def open_step(self, step: Path) -> None:
+    def open_step(self, step: Path, was: list | None = None, now: dict | None = None, mine: bool = False, undone: dict | None = None) -> None:
         """Another STEP (or the open one, edited): read, and the robot's links carried over to its parts."""
         step = Path(step).expanduser().resolve()
         if step.suffix.lower() not in (".step", ".stp") or not step.is_file():
             raise self.ApiError(f"not a STEP file: {step}")
-        if self.job.get("state") == "running":
-            raise self.ApiError("an export is running: open it when it is done")
-        self.sim_off()
+        if not mine:   # (mine: the caller has begun already, an edit that goes on with this)
+            self._begin(f"opening {step.name}")
+        try:
+            m = Model(step, self.model.out)
+            self.sim_off()
+        except Exception:
+            self._end()
+            raise
         self.sim = None
         self._mass_cache = {}
-        self.loaded = False
+        had, self.loaded = self.loaded, False
         self._say(f"opening {step.name}")
         self.ui.publish("reloading", {"file": step.name})
-        threading.Thread(target=self._load, args=(Model(step, self.model.out),), daemon=True).start()
+        threading.Thread(target=self._load, args=(m, was, now, had, undone), daemon=True).start()
 
     def _history(self) -> list:
         f = self.model.out / "steps" / "edits.json"
         return json.loads(f.read_text(encoding="utf-8")) if f.is_file() else []
 
-    def _edit(self, ops: list) -> None:
-        """The edit in a process of its own (OpenCascade can fail hard on a bad shape): the next STEP version, then opened."""
+    def _save_history(self, hist: list) -> None:
+        (self.model.out / "steps").mkdir(parents=True, exist_ok=True)
+        write_atomic(self.model.out / "steps" / "edits.json", json.dumps(hist, indent=1))
+
+    def _next_version(self) -> tuple[Path, Path]:
+        """An edit's file, steps/NAME.eN.step (none there yet), and the robot as it is now, kept beside it for Undo Edit."""
+        m, steps = self.model, self.model.out / "steps"
+        steps.mkdir(parents=True, exist_ok=True)
+        stem, n = re.sub(r"\.e\d+$", "", m.step.stem), len(self._history()) + 1
+        while (dest := steps / f"{stem}.e{n}{m.step.suffix}").exists():
+            n += 1
+        snap = steps / f"{dest.stem}.before.robot.json"
+        if m.spec_file.is_file():
+            write_atomic(snap, m.spec_file.read_text(encoding="utf-8"))
+        return dest, snap
+
+    def _take_edited(self, part: Path) -> Path:
+        """The open STEP, edited in SolidCraft's editor in the page: the next version (Undo Edit opens the one before), opened."""
+        m = self.model
+        dest, snap = self._next_version()
+        part.replace(dest)
+        hist = self._history()
+        hist.append({"before": str(m.step), "after": str(dest), "robot": str(snap), "ops": [{"op": "solidcraft"}],
+                     "summary": "edited in SolidCraft", "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+        self._save_history(hist)
+        self.open_step(dest, was=m.parts_with_middles(), mine=True)
+        return dest
+
+    def _take_parts(self, ids: list[int]) -> dict:
+        """The chosen parts written alone (assembly_edit.take), for the editor in the page -> its size and name."""
+        m = self.model
+        ids = sorted({int(i) for i in ids})
+        if not ids or any(m.part(i) is None for i in ids):
+            raise self.ApiError("no such parts")
+        steps = m.out / "steps"
+        steps.mkdir(parents=True, exist_ok=True)
+        dest = steps / "parts-to-edit.step"
+        with self.lock_take:
+            job = {"parts": {str(q["id"]): q["path"] for q in m.parts if "path" in q}, "ids": ids}
+            try:
+                res = WORKER.run({"do": "take", "step": str(m.step), "out": str(dest), "job": job})
+            except RuntimeError as e:
+                raise self.ApiError(str(e)) from None
+            return {**res, "data": base64.b64encode(dest.read_bytes()).decode()}
+
+    # ---------------------------------------------------------------- the design in the page's SolidCraft view
+    def design_state(self) -> dict:
+        m = self.model
+        kept = dsg.find(m)
+        bodies = self.design_bodies.get(str(m.step)) or (kept and kept["bodies"])
+        if not bodies:
+            return dict(self.design_job) if self.design_job.get("step") == str(m.step) else {"state": "none", "log": ""}
+        paths, missing = dsg.placements(m, bodies)
+        return {"state": "ready", "kept": bool(kept), "paths": paths, "missing": missing}
+
+    def _make_design(self, m: Model) -> None:
+        def say(s, state="running"):
+            self.design_job = {"state": state, "log": str(s)[-300:], "step": str(m.step)}
+            self.ui.publish("design", self.design_job)
+
+        try:
+            say("SolidCraft is reading the STEP on the server")
+            solidcraft.prepare(m, say)
+            say("ready", "ready")
+        except Exception as e:  # noqa: BLE001
+            say(e, "failed")
+
+    def _edit(self, ops: list, change: dict | None = None) -> None:
+        """The edit in a process of its own (OpenCascade can fail hard on a bad shape): the next STEP version, then opened.
+        change: what was changed in the page's SolidCraft or FreeCAD view, the ops made from it (design.py)."""
         m, t0 = self.model, time.time()
         tell = lambda s, state="running", **k: self.ui.publish("edit", {**k, "state": state, "log": s, "elapsed": round(time.time() - t0, 1)})   # noqa: E731
+        going = False   # (true: the new version is being opened, which ends it)
         try:
             if any("path" not in q for q in m.parts):
                 raise RuntimeError("the parts have no placements: open the file again (it is read once more)")
-            steps = m.out / "steps"
-            steps.mkdir(parents=True, exist_ok=True)
-            hist = self._history()
-            stem = re.sub(r"\.e\d+$", "", m.step.stem)
-            dest = steps / f"{stem}.e{len(hist) + 1}{m.step.suffix}"
-            n = len(hist) + 1
-            while dest.exists():
-                n += 1
-                dest = steps / f"{stem}.e{n}{m.step.suffix}"
-            snap = steps / f"{dest.stem}.before.robot.json"
-            if m.spec_file.is_file():
-                snap.write_text(m.spec_file.read_text(encoding="utf-8"), encoding="utf-8")
-            job = steps / f"{dest.stem}.job.json"
-            job.write_text(json.dumps({"parts": {str(q["id"]): q["path"] for q in m.parts}, "ops": ops}), encoding="utf-8")
-            env = dict(os.environ)
-            env["PYTHONPATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH", "")])
-            tell("editing the assembly (reading the STEP: a few seconds to a minute)")
-            p = subprocess.Popen([sys.executable, "-u", "-m", "model_crafter.assembly_edit", str(m.step), str(dest), str(job)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-            res = None
-            for line in p.stdout:
-                line = line.strip()
-                if line.startswith("RESULT "):
-                    res = json.loads(line[7:])
-                else:
-                    line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()   # (OpenCascade's coloured messages)
-                    if line and not line.startswith("*") and "Step File" not in line and "Statistic" not in line:
-                        tell(line[-160:])
-            p.wait()
-            if not res or res.get("error"):
-                raise RuntimeError((res or {}).get("error") or f"the edit stopped (exit {p.returncode})")
-            said = m.save_spec_after_edit(res.get("deleted") or [], res.get("moved") or {}, res.get("replaced") or [])
+            steps, hist = m.out / "steps", self._history()
+            dest, snap = self._next_version()
+            tell("editing the assembly")
+            shapes = [o for o in ops if o.get("op") == "reshape"]   # (parts back from SolidCraft's editor in the page)
+            was = m.parts_with_middles() if shapes else None
+            res = WORKER.run({"do": "edit", "step": str(m.step), "out": str(dest), "job": {"parts": {str(q["id"]): q["path"] for q in m.parts}, "ops": ops}}, tell)
+            if change is not None and not any(res.get(k) for k in ("deleted", "moved", "replaced", "inserted")):
+                dest.unlink()   # (what was changed gave the same shapes)
+                tell("the parts are as they were", "done", nothing=True)
+                return
+            if change is not None and "bodies" in change:
+                self.design_bodies = {str(dest): dsg.bodies_after(m, change["bodies"], change["paths"], change, res)}
+            if shapes and not (res.get("deleted") or res.get("moved") or res.get("replaced") or res.get("inserted")):
+                raise RuntimeError("nothing was changed in the editor: the parts are as they were")
+            with self.lock:   # (no change of the robot between this and the opening: it would be written over it)
+                said = m.save_spec_after_edit(res.get("deleted") or [], res.get("moved") or {}, res.get("replaced") or [], res.get("now"))
+                self.loaded = False
             summary = "; ".join(x for x in [f"{len(res['deleted'])} deleted" if res.get("deleted") else "", f"{len(res['moved'])} moved" if res.get("moved") else "",
-                                             f"{len(res['replaced'])} replaced" if res.get("replaced") else "", f"{len(res['inserted'])} inserted" if res.get("inserted") else ""] if x)
+                                             f"{len(res['replaced'])} {'reshaped in ' + (change or {}).get('editor', 'SolidCraft') if shapes else 'replaced'}" if res.get("replaced") else "", f"{len(res['inserted'])} inserted" if res.get("inserted") else ""] if x)
             hist.append({"before": str(m.step), "after": str(dest), "robot": str(snap), "ops": ops, "summary": summary, "robot_said": said, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
-            (steps / "edits.json").write_text(json.dumps(hist, indent=1), encoding="utf-8")
+            self._save_history(hist)
             tell(f"{summary or 'edited'} in {res.get('seconds')} s: opening the new version", "done", robot=said)
-            self.editing = False
-            self.open_step(dest)
+            self.loaded = True   # (as open_step finds it: a file is open)
+            self.open_step(dest, was=was, now=res.get("now"), mine=True)
+            going = True
         except Exception as e:  # noqa: BLE001
+            self.loaded = True
             tell(str(e), "failed")
         finally:
-            self.editing = False
+            if change is not None:
+                self._drop_sent(f for o in ops for f in [*(o.get("files") or {}).values(), o.get("step")] if f)
+            if not going:
+                self._end()
+
+    @staticmethod
+    def _warm(m) -> None:
+        try:
+            WORKER.run({"do": "hold", "step": str(m.step)})
+        except RuntimeError:   # (the edit says it then)
+            pass
+
+    def _drop_sent(self, files) -> None:
+        """The shapes the page's view sent for one edit (steps/view-N-TIME.step), done with. No other file: a path here comes from the page."""
+        steps = (self.model.out / "steps").resolve()
+        for f in {Path(f).resolve() for f in files}:
+            if f.parent == steps and re.fullmatch(r"view-\d+-\d{8}-\d{6}\.step", f.name):
+                f.unlink(missing_ok=True)
 
     def _watch(self) -> None:
         """The open STEP saved over (SolidCraft's desktop app, another CAD program): opened again once it stops changing."""
@@ -311,7 +640,7 @@ class Crafter:
         seen = None
         while True:
             time.sleep(2.0)
-            if not self.loaded or self._stamp is None:
+            if not self.loaded or self._stamp is None or self.busy:
                 continue
             now = self._file_stamp(self.model.step)
             if now is None or now == self._stamp:
@@ -683,7 +1012,7 @@ class Crafter:
                               for p in m.parts] if self.loaded else [],
                     "spec": m.spec, "materials": materials(), "solidcraft": bool(solidcraft.cli()), "job": self.job,
                     "view": self.view_state(), "tint": self.tint_on, "arrows": self.arrows, "open_link": self.open_link,
-                    "solidcraft_web": bool(self.ui.mounts), "report": m.remap_report, "config": m.config}
+                    "solidcraft_web": solidcraft_web() is not None, "uploads": 6, "freecad_web": freecad_web() is not None, "freecad_native": freecad_native.folder() is not None, "report": m.remap_report, "diff": getattr(self, "diff", None), "config": m.config}
 
         @ui.post("/api/view")
         def view(b):
@@ -982,14 +1311,15 @@ class Crafter:
             self._need()
             from model_crafter import configs
 
-            if self.job.get("state") == "running":
-                raise E("an export is running: load it when it is done")
+            self._begin("loading a config")
             try:
                 with self.lock:
                     self.model.config = configs.load(self.model, Path(str(b.get("path") or "")), log=lambda s: None)
+                self._new_spec(self.model.spec)
             except (ValueError, OSError) as e:
                 raise E(str(e)) from None
-            self._new_spec(self.model.spec)
+            finally:
+                self._end()
             return {"spec": self.model.spec, "config": self.model.config}
 
         @ui.post("/api/links_from_subs")
@@ -1059,6 +1389,151 @@ class Crafter:
 
             return File(self.model.step, self.model.step.name, "application/step")
 
+        @ui.post("/api/take_parts")
+        def take_parts(b):
+            self._need()
+            return self._take_parts(b.get("ids") or [])
+
+        @ui.get("/api/design")
+        def design(q):
+            self._need()
+            return self.design_state()
+
+        @ui.post("/api/design")
+        def design_make(b):
+            self._need()
+            if not solidcraft.cli():
+                raise E("SolidCraft's command line is not installed: python tools/get_solidcraft.py --cli")
+            st = self.design_state()
+            if st["state"] in ("none", "failed") or (st["state"] == "ready" and not st["kept"]):
+                self.design_bodies = {}
+                self.design_job = {"state": "running", "log": "starting", "step": str(self.model.step)}
+                threading.Thread(target=self._make_design, args=(self.model,), daemon=True).start()
+                return dict(self.design_job)
+            return st
+
+        @ui.get("/api/room")
+        def room(q):
+            """GB of memory free, or null: the page starts the SolidCraft view ahead of the click only when there is plenty."""
+            gb = freecad_native.room()
+            return {"gb": None if gb is None else round(gb, 1)}
+
+        @ui.get("/api/design_file")
+        def design_file(q):
+            from viser_webui import File
+
+            self._need()
+            kept = dsg.find(self.model)
+            if not kept:
+                raise E("no design of this STEP yet")
+            return File(kept["sc"], f"{self.model.step.stem}.sc", "application/octet-stream")
+
+        @ui.get("/api/step_file")
+        def step_file(q):
+            from viser_webui import File
+
+            self._need()
+            return File(self.model.step, self.model.step.name, "application/octet-stream")
+
+        @ui.post("/api/freecad_start")
+        def freecad_start(b):
+            self._need()
+            if not freecad_native.NATIVE.running and not b.get("force") and (gb := freecad_native.room()) is not None and gb < freecad_native.NEEDS:
+                return {"little": round(gb, 1), "needs": freecad_native.NEEDS}
+            try:
+                return {"new": freecad_native.NATIVE.start((b.get("width") or 1600, b.get("height") or 900))}
+            except (RuntimeError, OSError) as e:
+                raise E(str(e)) from None
+
+        @ui.post("/api/warm")
+        def warm(b):
+            """The open STEP read into the worker's memory now, before the edit that will need it (a change was made in the view)."""
+            self._need()
+            m = self.model
+            if not self.busy and all("path" in q for q in m.parts):
+                threading.Thread(target=self._warm, args=(m,), daemon=True).start()
+            return {}
+
+        @ui.post("/api/freecad")
+        def freecad(b):
+            self._need()
+            fn, args = str(b.get("fn") or ""), b.get("args") if isinstance(b.get("args"), dict) else {}
+            if fn not in FREECAD_DOES and not (fn == "check" and os.environ.get("MC_FREECAD_CHECK") == "1"):   # (check runs any Python: for the tests)
+                raise E("unknown request")
+            if fn in ("open", "again", "settle"):   # (always the STEP that is open here)
+                args = {"path": str(self.model.step)}
+            try:
+                return {"value": freecad_native.NATIVE.call(fn, args)}
+            except (RuntimeError, OSError) as e:
+                raise E(str(e)) from None
+
+        @ui.get("/api/freecad_file")
+        def freecad_file(q):
+            from viser_webui import File
+
+            try:
+                p = freecad_native.NATIVE.file(str(q.get("path") or ""))
+            except RuntimeError as e:
+                raise E(str(e)) from None
+            return File(p, p.name, "application/octet-stream")
+
+        def ours(b):   # (what the page sends is of the STEP open now)
+            self._need()
+            if str(b.get("path") or "") != str(self.model.step):
+                raise E(f"another file was opened meanwhile ({self.model.step.name})")
+
+        @ui.post("/api/view_match")
+        def view_match(b):
+            ours(b)
+            try:
+                paths, missing = dsg.placements(self.model, dsg.clean_bodies(b.get("bodies")))
+            except (ValueError, KeyError, TypeError) as e:
+                raise E(str(e)) from None
+            return {"paths": paths, "missing": missing}
+
+        @ui.post("/api/design_sync")
+        def design_sync(b):
+            ours(b)
+            editor = "FreeCAD" if b.get("editor") == "freecad" else "SolidCraft"
+            st = self.design_state()
+            if editor == "SolidCraft" and st["state"] != "ready":
+                raise E("no design of this STEP is open")
+            change = {k: b.get(k) or [] for k in ("changed", "moved", "deleted", "added")}
+            try:
+                ops = dsg.ops(self.model, change)
+            except (ValueError, KeyError, TypeError) as e:
+                raise E(str(e)) from None
+            if not ops:
+                raise E("nothing was changed")
+            change["editor"] = editor
+            if editor == "SolidCraft":   # (FreeCAD tells its parts itself, after the edit: /api/view_match)
+                change |= {"paths": st["paths"], "bodies": self.design_bodies.get(str(self.model.step)) or dsg.find(self.model)["bodies"]}
+            self._begin("an edit")
+            threading.Thread(target=self._edit, args=(ops, change), daemon=True).start()
+            return {"edit": "running"}
+
+        @ui.post("/api/design_save")
+        def design_save(b):
+            ours(b)
+            k, n = int(b.get("index", 0)), int(b.get("count", 1))
+            if not (0 <= k < n <= 400):
+                raise E("chunk index out of range")
+            part = self.model.out / "design" / "saving.part"
+            part.parent.mkdir(parents=True, exist_ok=True)
+            if k == 0:
+                self.design_next = 0
+            if getattr(self, "design_next", None) != k:
+                raise E("chunks out of order: send it again")
+            with part.open("ab" if k else "wb") as f:
+                f.write(base64.b64decode(b.get("data") or ""))
+            self.design_next = k + 1
+            if k == n - 1:
+                bodies = self.design_bodies.get(str(self.model.step))
+                if not bodies:
+                    raise E("this design is not the one of the open STEP")
+                dsg.keep(self.model, part, bodies)
+            return {"received": k + 1, "of": n}
+
         @ui.post("/api/open")
         def open_(b):
             self.open_step(Path(str(b.get("path") or "")))
@@ -1072,18 +1547,38 @@ class Crafter:
             k, n = int(b.get("index", 0)), int(b.get("count", 1))
             if not (0 <= k < n <= 400):
                 raise E("upload: chunk index out of range")
+            if b.get("edited"):   # (the open STEP back from SolidCraft's editor in the page; path: the file it was given)
+                self._need()
+                if str(b.get("path") or "") != str(self.model.step):
+                    raise E(f"another file was opened meanwhile ({self.model.step.name}): this edit is of {Path(str(b.get('path') or '?')).name}")
+                if self.busy:
+                    raise E(f"{self.busy} is running: save it back when that is done")
             folder = self.model.out / "steps"
             folder.mkdir(parents=True, exist_ok=True)
             part = folder / (name + ".part")
             if k == 0:
-                self.upload = {"name": name, "next": 0}
-            if self.upload.get("name") != name or self.upload.get("next") != k:
+                self.uploads[name] = 0
+            if self.uploads.get(name) != k:
                 raise E("upload: chunks out of order: send it again")
             with part.open("ab" if k else "wb") as f:
                 f.write(base64.b64decode(b.get("data") or ""))
-            self.upload["next"] = k + 1
+            self.uploads[name] = k + 1
             if k < n - 1:
                 return {"received": k + 1, "of": n}
+            self.uploads.pop(name, None)
+            if b.get("edited") and b.get("ids"):   # (some of its parts: put back into the assembly, then opened; event "edit" tells)
+                dest = folder / f"{Path(name).stem}-{time.strftime('%Y%m%d-%H%M%S')}{Path(name).suffix}"
+                part.replace(dest)
+                self._begin("an edit")
+                threading.Thread(target=self._edit, args=([{"op": "reshape", "ids": [int(i) for i in b["ids"]], "step": str(dest)}],), daemon=True).start()
+                return {"received": n, "of": n, "edit": "running"}
+            if b.get("edited"):
+                self._begin("an edit")
+                try:
+                    return {"received": n, "of": n, "path": str(self._take_edited(part))}
+                except Exception:
+                    self._end()
+                    raise
             stem, ext = Path(name).stem, Path(name).suffix
             dest = folder / f"{stem}-{time.strftime('%Y%m%d-%H%M%S')}{ext}"
             part.replace(dest)
@@ -1098,15 +1593,15 @@ class Crafter:
             ops = [o for o in b.get("ops") or [] if isinstance(o, dict)]
             if not ops:
                 raise E("edit: {ops: [...]}")
-            if self.job.get("state") == "running" or getattr(self, "editing", False):
-                raise E("an export or an edit is running")
-            self.editing = True
+            self._begin("an edit")
             threading.Thread(target=self._edit, args=(ops,), daemon=True).start()
             return {"edit": "running"}
 
         @ui.post("/api/edit_undo")
         def edit_undo(b):
             self._need()
+            if self.busy:
+                raise E(f"{self.busy} is running: try again when it is done")
             hist = self._history()
             if not hist:
                 raise E("no edit to undo")
@@ -1114,10 +1609,19 @@ class Crafter:
             before, snap = Path(last["before"]), Path(last["robot"])
             if not before.is_file():
                 raise E(f"the version before the edit is gone: {before}")
-            if snap.is_file():
-                self.model.spec_file.write_text(snap.read_text(encoding="utf-8"), encoding="utf-8")
-            (self.model.out / "steps" / "edits.json").write_text(json.dumps(hist, indent=1), encoding="utf-8")
-            self.open_step(before)
+            self._begin("an undo")
+            try:
+                with self.lock:
+                    self.loaded = False   # (no change of the robot written over the one put back)
+                    if snap.is_file():
+                        write_atomic(self.model.spec_file, snap.read_text(encoding="utf-8"))
+                    self._save_history(hist)
+                self.loaded = True
+                self.open_step(before, mine=True, undone=last)
+            except Exception:
+                self.loaded = True
+                self._end()
+                raise
             return {"undone": last.get("summary")}
 
         @ui.get("/api/edits")
@@ -1127,8 +1631,6 @@ class Crafter:
         @ui.post("/api/export")
         def export(b):
             self._need()
-            if self.job.get("state") == "running":
-                raise E("an export is running")
             ex.check_spec(self.model.spec)
             try:
                 ex.check_drive(b.get("runner") or "none", b.get("actuator") or "position", b.get("control") or "position")
@@ -1138,6 +1640,7 @@ class Crafter:
                 stt = ex.studio_folder_state(str(b["studio"]), str(b.get("workspace") or ""))
                 if not stt["ok"]:
                     raise E(stt["why"])
+            self._begin("an export")
             self.job = {"state": "running", "t0": time.time(), "log": []}
             log = self.job["log"]
 
@@ -1158,15 +1661,28 @@ class Crafter:
                         self.job["file"] = str(self.model.out / "export-failed.log")
                     except OSError:
                         pass
+                finally:
+                    self._end()
                 self.ui.publish("job", self.job)
 
             threading.Thread(target=run, daemon=True).start()
             return {"job": {"state": "running"}}
 
 
+def is_local(host: str) -> bool:
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
 def serve(step: Path, out: Path, host: str = "127.0.0.1", port: int = 8300, spec: Path | None = None, allowed_hosts=()) -> Crafter:
     m = Model(step, out)
     m.spec_from = Path(spec) if spec else None
     c = Crafter(m, host, port, allowed_hosts)
+    if not is_local(host) or allowed_hosts:   # (the page opens, reads and writes files as you: from another machine only with the key)
+        c.ui.key = os.environ.get("MODEL_CRAFTER_KEY") or secrets.token_urlsafe(18)
     c.ui.start()
     return c

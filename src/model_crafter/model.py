@@ -1,6 +1,6 @@
 """A STEP file and the robot made from it.
 
-    Model(step, out)          the file's parts read and meshed once (step_parts, in processes of their own: a big
+    Model(step, out)          the file's parts read and meshed once (step_parts, in a process of its own, worker.py: a big
                               assembly takes a few minutes the first time), kept in <out>/cache/<file>-<mtime>/
     model.load(log)           read, mesh, open
     model.axes(min_d, small)  the assembly's bores and shafts, coaxial faces of several parts as one line (step_parts.group_axes)
@@ -13,6 +13,7 @@ upper, effort, velocity}}]}; angles in degrees, lengths in mm, the CAD's frame (
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
@@ -21,6 +22,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
+
+from model_crafter.worker import WORKER, stamp
 
 JOINT_TYPES = ("revolute", "continuous", "prismatic", "fixed")
 
@@ -236,6 +239,12 @@ class Model:
         if p.wait() != 0:
             raise RuntimeError("reading the STEP failed: " + " | ".join(tail[-5:]))
 
+    def _scan(self, log) -> None:
+        try:
+            WORKER.run({"do": "scan", "step": str(self.step), "out": str(self.cache)}, log)
+        except RuntimeError as e:
+            raise RuntimeError(f"reading the STEP failed: {e}") from None
+
     def step_colors(self, log=print) -> dict:
         """{part id: {"hex": "#rrggbb" | None, "faces": {face index: "#rrggbb"}}}: the STEP's colours (step_colors.py, in a process of
         its own, about 10 s; kept in the cache)."""
@@ -279,9 +288,18 @@ class Model:
     def load(self, log=print) -> None:
         self.cache.mkdir(parents=True, exist_ok=True)
         pj, mz = self.cache / "parts.json", self.cache / "meshes.npz"
+        if pj.is_file():   # (the folder's name has the file's time in seconds: a file saved twice within one is told by the rest; a scan cut short, too)
+            try:
+                had = json.loads(pj.read_text(encoding="utf-8")).get("stamp")
+            except ValueError:
+                had = []
+            if had is not None and had != stamp(self.step):
+                pj.unlink()
         if not pj.is_file():
+            for f in ("meshes.npz", "cylinders.json", "colors.json", "mass.json"):
+                (self.cache / f).unlink(missing_ok=True)
             log(f"reading the parts of {self.step.name} (a big assembly: a minute or two)")
-            self._run(["scan", str(self.step), str(self.cache)], log)
+            self._scan(log)
         info = json.loads(pj.read_text(encoding="utf-8"))
         from model_crafter.step_parts import have_ocp
         if info["parts"] and any("path" not in q for q in info["parts"]) and have_ocp():   # (an older scan: no placements to edit by)
@@ -289,7 +307,7 @@ class Model:
             for f in (pj, mz, self.cache / "cylinders.json"):
                 if f.exists():
                     f.unlink()
-            self._run(["scan", str(self.step), str(self.cache)], log)
+            self._scan(log)
             info = json.loads(pj.read_text(encoding="utf-8"))
         meshed = set(int(k[1:]) for k in np.load(mz).files if k[0] == "v") if mz.is_file() else set()
         todo = [p["id"] for p in info["parts"] if p["id"] not in meshed]
@@ -321,6 +339,19 @@ class Model:
     def meshes(self):
         return np.load(self.cache / "meshes.npz")
 
+    def parts_with_middles(self) -> list[dict]:
+        """The parts, each with its surface's centre (mid_mm): it hardly moves when the same shape is meshed again, as its box does."""
+        z, out = self.meshes(), []
+        for q in self.parts:
+            k = q["id"]
+            if f"v{k}" in z.files and len(z[f"f{k}"]):
+                t = z[f"v{k}"].astype(float)[z[f"f{k}"]] * 1e3
+                w = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
+                if w.sum() > 0:
+                    q = {**q, "mid_mm": ((t.mean(1) * w[:, None]).sum(0) / w.sum()).tolist()}
+            out.append(q)
+        return out
+
     # ---------- the axes ----------
     def axes(self, min_d_mm: float = 4.0, small: bool = False) -> list[dict]:
         from model_crafter import step_parts as sp
@@ -328,7 +359,7 @@ class Model:
         cf = self.cache / "cylinders.json"
         if self._axes_faces is None:
             if not cf.is_file() or cf.stat().st_mtime < (self.cache / "meshes.npz").stat().st_mtime:
-                cf.write_text(json.dumps(sp.cylinder_faces(self.info, self.meshes())), encoding="utf-8")
+                sp.write_atomic(cf, json.dumps(sp.cylinder_faces(self.info, self.meshes())))
             self._axes_faces = json.loads(cf.read_text(encoding="utf-8"))
         return [{**a, "i": i} for i, a in enumerate(sp.group_axes(self._axes_faces, min_d_mm, small))]
 
@@ -347,7 +378,7 @@ class Model:
         src = s.get("source") or {}
         moved = None
         if refs and src.get("stamp") and src.get("stamp") != self.cache.name:   # another file, or the file edited: the parts found again
-            moved, lost = remap_parts(refs, self.parts)
+            moved, lost = remap_parts(refs, self.parts, reshaped=True)
             self.remap_report = {"from": src.get("file"), "kept": len(moved), "lost": [refs[i]["name"] for i in lost],
                                  "renumbered": sum(1 for a, b in moved.items() if b != [a]), "split": sum(1 for b in moved.values() if len(b) > 1)}
         links = []
@@ -367,10 +398,12 @@ class Model:
                 if j in valid:
                     colors[str(j)] = v
         pmass = {}   # the parts' own masses, carried over as the colours are
+        vol = {p["id"]: float(p.get("vol_cm3") or 0) for p in self.parts}
         for k, v in (s.get("part_mass") or {}).items():
-            for j in (moved.get(int(k), []) if moved is not None else [int(k)]):
-                if j in valid:
-                    pmass[str(j)] = v
+            to = [j for j in (moved.get(int(k), []) if moved is not None else [int(k)]) if j in valid]
+            whole = sum(vol.get(j, 0) for j in to)
+            for j in to:   # (a given mass of a part split into its solids: shared by their volumes, not given to each)
+                pmass[str(j)] = {**v, "kg": float(v["kg"]) * (vol.get(j, 0) / whole if whole > 0 else 1 / len(to))} if len(to) > 1 and isinstance(v, dict) and v.get("kg") else v
         if links:
             self.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
                          "part_mass": clean_part_mass(pmass, valid), "build": clean_build(s.get("build")), "reference": clean_reference(s.get("reference")),
@@ -388,11 +421,12 @@ class Model:
         tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
         tmp.replace(self.spec_file)
 
-    def save_spec_after_edit(self, deleted: list[int], moved: dict, replaced=()) -> list[str]:
+    def save_spec_after_edit(self, deleted: list[int], moved: dict, replaced=(), now=None) -> list[str]:
         """Before an edited file is opened: the deleted parts out of their links, and the robot's record of the parts written with
         the moved ones where the edit put them (their meshes moved by the edit's matrices: exact boxes), still marked as of this
         file: the edited file's parts are then found again by name, volume and place. A link whose parts all moved by one matrix
-        moved: its joint, inertia, correction, frame and the tool point on it go along. -> what was changed, and what needs a look."""
+        moved: its joint, inertia, correction, frame and the tool point on it go along. now: {id: {vol_cm3, bbox_mm}} of the parts
+        given a new shape. -> what was changed, and what needs a look."""
         from model_crafter.frames import chain_end
 
         gone, said = set(int(i) for i in deleted), []
@@ -433,7 +467,7 @@ class Model:
                 v = z[f"v{q['id']}"].astype(float) * 1e3
                 w = v @ np.asarray(M, float)[:3, :3].T + np.asarray(M, float)[:3, 3]
                 bb = [round(float(x), 1) for x in (*w.min(0), *w.max(0))]
-            refs[str(q["id"])] = {"name": q["name"], "vol_cm3": q["vol_cm3"], "bbox_mm": bb}
+            refs[str(q["id"])] = {"name": q["name"], "vol_cm3": q["vol_cm3"], "bbox_mm": bb, **((now or {}).get(str(q["id"])) or {})}
         out = {**self.spec, "source": {"file": str(self.step), "stamp": self.cache.name}, "refs": refs}
         tmp = self.spec_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
@@ -592,12 +626,14 @@ def _turn_frame(f, R, joint=None):
     return {k: f[k] if along(f.get(k)) else _turn(R, F[:, c]) for k, c in (("z", 2), ("x", 0))}
 
 
-def remap_parts(refs: dict[int, dict], parts: list[dict]) -> tuple[dict[int, list[int]], list[int]]:
+def remap_parts(refs: dict[int, dict], parts: list[dict], reshaped: bool = False) -> tuple[dict[int, list[int]], list[int]]:
     """The parts of an edited (or re-exported) file found again: {old id: [new ids]}, and the old ids not found.
     One to one first: the same name, volume within 1 % and the box's middle within 5 % of the part's size (2 mm at least), the
     nearest; else a renamed part: volume within 0.5 % and its middle within 2 mm. Then a part split into several (a writer that puts
     each solid of a part apart, often under a generic name): the parts left inside its box whose volumes add up to its own (2 %).
-    Largest parts first, each new part taken once."""
+    Largest parts first, each new part taken once.
+    reshaped: then a part whose shape was edited (another volume): its name on one part only in both files and the boxes touching,
+    or the one part of its name whose box is mostly its own (shared / joined volume at least a half)."""
     moved, lost, taken = {}, [], set()
     mid = lambda bb: (np.asarray(bb[:3], float) + np.asarray(bb[3:], float)) / 2   # noqa: E731
     cand = [(q, mid(q["bbox_mm"])) for q in parts]
@@ -630,4 +666,62 @@ def remap_parts(refs: dict[int, dict], parts: list[dict]) -> tuple[dict[int, lis
             taken.update(moved[old])
         else:
             lost.append(old)
+    if reshaped and lost:
+        names = lambda it: collections.Counter(q["name"] for q in it)   # noqa: E731
+        n_old, n_new, still = names(refs.values()), names(parts), []
+        for old in lost:
+            r = refs[old]
+            hits = [(q["id"], _box_share(r["bbox_mm"], q["bbox_mm"])) for q in parts if q["id"] not in taken and q["name"] == r["name"]]
+            alone = n_old[r["name"]] == 1 and n_new[r["name"]] == 1
+            hits = [i for i, share in hits if share >= 0.5 or (alone and share > 0)]
+            if len(hits) == 1:
+                moved[old] = hits
+                taken.add(hits[0])
+            else:
+                still.append(old)
+        lost = still
     return moved, lost
+
+
+def _box_share(a, b) -> float:
+    """The two boxes' shared volume over their joined volume (0.1 mm added around, for flat parts)."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    vol = lambda lo, hi: float(np.prod(np.clip(hi - lo + 0.2, 0, None)))   # noqa: E731
+    both = vol(np.maximum(a[:3], b[:3]), np.minimum(a[3:], b[3:]))
+    return both / (vol(a[:3], a[3:]) + vol(b[:3], b[3:]) - both)
+
+
+def parts_diff(old: list[dict], new: list[dict], now: dict | None = None) -> dict:
+    """What an edit made of the parts, all of them (in a link or not): {changed: [{id, name, from_cm3, to_cm3, moved_mm}], gone, added, same}.
+    Changed: another volume (by more than 0.05 %: writing a STEP again moves the meshed volume a little), or its middle moved by
+    more than 0.1 mm (the surface's centre where both have it, Model.parts_with_middles; else the box's).
+    now: {id (str): {vol_cm3, bbox_mm}}, what the edit says it made of a part: found by that."""
+    by = {q["id"]: q for q in new}
+    refs = {q["id"]: q for q in old}
+    moved, lost = remap_parts({i: {**q, **((now or {}).get(str(i)) or {})} for i, q in refs.items()}, new, reshaped=True)
+    changed, taken = [], set()
+    for i, ids in moved.items():
+        taken.update(ids)
+        r, qs = refs[i], [by[j] for j in ids]
+        v0, v1 = float(r["vol_cm3"]), float(sum(q["vol_cm3"] for q in qs))
+        if len(qs) == 1 and r.get("mid_mm") and qs[0].get("mid_mm"):
+            d = float(np.linalg.norm(np.subtract(qs[0]["mid_mm"], r["mid_mm"])))
+        else:
+            lo, hi = np.min([q["bbox_mm"][:3] for q in qs], axis=0), np.max([q["bbox_mm"][3:] for q in qs], axis=0)
+            bb = np.asarray(r["bbox_mm"], float)
+            d = float(np.linalg.norm((lo + hi) / 2 - (bb[:3] + bb[3:]) / 2))
+        if abs(v1 - v0) > max(5e-4 * abs(v0), 2e-3) or d > 0.1:
+            changed.append({"id": ids[0], "name": r["name"], "from_cm3": round(v0, 3), "to_cm3": round(v1, 3), "moved_mm": round(d, 2)})
+    changed.sort(key=lambda c: -abs(c["to_cm3"] - c["from_cm3"]))
+    return {"changed": changed, "gone": [refs[i]["name"] for i in lost], "added": [q["name"] for q in new if q["id"] not in taken],
+            "same": len(moved) - len(changed)}
+
+
+def given_masses(spec: dict, ids) -> list[str]:
+    """The links holding a changed part whose mass or inertia was given by hand (it does not follow the shape)."""
+    ids, pm, out = set(ids), spec.get("part_mass") or {}, []
+    for L in spec.get("links") or []:
+        mine = ids & set(L.get("parts") or [])
+        if mine and (L.get("inertial") or L.get("mass_kg") or L.get("correction") or any(str(i) in pm for i in mine)):
+            out.append(L["name"])
+    return out

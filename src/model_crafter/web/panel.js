@@ -42,7 +42,7 @@ function cue(t) { $("cueline").textContent = t; }
 async function load() {
   const st = await vw.api("/api/state");
   $("file").textContent = st.file; $("file").title = st.path;
-  S.mats = st.materials; S.spec = st.spec; S.openLink = st.open_link || 1; S.solidcraft = st.solidcraft; S.scweb = st.solidcraft_web;
+  S.mats = st.materials; S.spec = st.spec; S.openLink = st.open_link || 1; S.solidcraft = st.solidcraft; S.scweb = st.solidcraft_web; S.fcweb = st.freecad_web; S.fcnative = !!st.freecad_native && !new URLSearchParams(location.search).has("fcweb"); S.uploads = st.uploads || 1;
   S.tint = st.tint; S.arrows = S.arrows || "auto"; S.frames = S.frames || "all";
   say(st.status, st.loaded ? "ok" : "");
   if (!st.loaded) return;
@@ -52,6 +52,7 @@ async function load() {
   $("st-parts").textContent = `${S.parts.length} parts`;
   for (const key of openKeys()) S.open.add(key);
   if (st.report) S.report = { ...st.report, file: st.file };
+  S.diff = st.diff || null;
   if (st.job && (st.job.state === "done" || st.job.state === "failed")) S.job = st.job;
   if (S.job && S.job.state === "done" && !S.jobSig) S.jobSig = specSig();   // (an export from before this page: taken as current)
   vw.api("/api/edits").then((r) => { S.nedits = (r.edits || []).length; renderFlow(); }).catch(() => {});
@@ -136,19 +137,20 @@ function viewSync(v) {
   const c = $("selchip");
   c.className = "mc-chip" + (S.sel.length ? " on" : "");
   put(c, S.sel.length ? `${S.sel.length} selected` : "nothing selected", S.sel.length ? h("span", { class: "x", title: "select nothing (Esc)", onclick: () => select([]) }, "×") : null);
+  dkView();   // (the SolidCraft view follows)
 }
 async function view(op, extra = {}) { const r = await api("/api/view", { op, ...extra }); viewSync(r); renderAll(); return r; }
 const select = (ids, mode = "set") => view("select", { ids, mode });
 const isolate = (ids) => view("isolate", { ids });
 const exitIsolate = () => view("exit_isolate");
 function toggleIsolate() { if (S.isolated) exitIsolate(); else if (S.sel.length) isolate(S.sel); else cue("Select parts first: Isolate shows only them (with their axes); Exit Isolation shows the rest again."); }
-const cam = (op, extra = {}) => api("/api/camera", { op, ...extra });
+const cam = (op, extra = {}) => (DK.on ? dkFit(op, extra) : api("/api/camera", { op, ...extra }));
 const hide = (ids) => view("hide", { ids });
 const showMore = (ids) => view("add", { ids });
 const showAll = () => view("show", { ids: S.parts.filter(visible).map((p) => p.id), frame: true });
-const zoom = (ids) => view("zoom", { ids });
+const zoom = (ids) => (DK.on ? select(ids).then(() => cam("fit", { on: "sel" })) : view("zoom", { ids }));
 const arrowsSync = () => api("/api/view", { op: "arrows", mode: arrowsMode(), frames: S.frames || "all", open_link: S.openLink });
-function renderAll() { renderTree(); renderProps(); if (S.nav === "robot") renderRobotNav(); if (S.dlg && ["link", "measure", "joint", "adelete", "amove", "areplace"].includes(S.dlg.kind)) renderDialog(); }
+function renderAll() { renderTree(); renderProps(); if (S.nav === "robot") renderRobotNav(); if (S.dlg && ["link", "measure", "joint", "edit", "adelete", "amove", "areplace"].includes(S.dlg.kind)) renderDialog(); }
 
 // ================================================================ the Assembly navigator
 function buildTree() {
@@ -241,7 +243,7 @@ function renderAsmCard() {
   const pct = (n, of) => (of ? Math.round((100 * n) / of) : 0);
   const stat = (cls, n, t, go) => h("div", { class: "stat " + cls }, h("span", { class: "n" }, n), h("span", {}, t), go || null);
   put(el, h("div", { class: "ch" }, h("b", {}, "Assembly"), h("span", { class: "meta" }, `${P.length} parts · ${S.axes.length} axes in ${S.partAx.size} parts`)),
-    robot ? h("div", { class: "bar", title: `${bigIn} of ${big.length} structural parts in links` }, h("span", { style: `width:${pct(bigIn, big.length)}%;background:#3a9a5b` }), h("span", { style: `width:${100 - pct(bigIn, big.length)}%;background:#f0b44c` })) : null,
+    robot ? h("div", { class: "bar", title: `${bigIn} of ${big.length} structural parts in links` }, h("span", { style: `width:${pct(bigIn, big.length)}%;background:var(--ok)` }), h("span", { style: `width:${100 - pct(bigIn, big.length)}%;background:#f0b44c` })) : null,
     robot ? stat(unb.length ? "warn" : "ok", `${bigIn}/${big.length}`, `structural parts in ${links.length} links${unb.length ? "" : " ✓"}`, h("button", { class: "vw-btn small go", onclick: () => nav("robot"), title: "the Robot navigator" }, "Robot →"))
       : stat("warn", "–", "no robot yet: Robot → Links from Sub-assemblies", h("button", { class: "vw-btn small go", onclick: () => ribbon("robot") }, "Robot ▸")),
     configWaits() ? stat("warn", "★", `a finished robot is saved for this STEP: ${configWaits().name} (${configWaits().links} links)`,
@@ -522,6 +524,7 @@ function axMenu(e, a) {
 }
 // picking an axis in the 3D view: its line (always clickable) or, while picking, a part near its bore
 async function axPickOn(on, forLink = null) {
+  if (on) dkLeave("Axes are picked");
   S.axPick = !!on; S.axPickFor = on ? forLink : null;
   if (on && S.mode && S.mode.startsWith("jax")) await pickFaces(null);
   await api("/api/axis_pick", { on: S.axPick, shared: $("axshared").checked });
@@ -701,7 +704,7 @@ function openDialog(kind, k) {
   S.view = "dialog";
   if (kind === "explode") $("exbar").hidden = true;
   if (kind === "mass") massCalc();
-  if (kind === "joint") axPickOn(true);
+  if (kind === "joint" && !DK.on) axPickOn(true);   // (axes are drawn in the fast viewer: beside SolidCraft only when asked for)
   if (kind === "joints") {   // (the joints move the parts as built: an exploded view collapsed first, or a moved link would jump back)
     if (S.exploded || S.exA > 0 || S.exP > 0) { explodeTo(0, 0, false); cue("The exploded view collapsed: the joints move the robot as built."); }
     sim("on");
@@ -889,6 +892,7 @@ function selMiddle() {
   return lo.map((x, i) => +((x + hi[i]) / 2).toFixed(2));
 }
 async function pickFaces(k) {
+  if (k !== null) dkLeave("Faces are picked");
   if (k !== null && S.axPick) await axPickOn(false);
   S.pickSay = k === null ? "" : "click the faces of a bore, a shaft or a flange";
   const r = await api("/api/pick", { link: k }); viewSync(r); renderDialog();
@@ -1270,6 +1274,7 @@ function urdfBody() {
   if (j && j.state === "done" && S.lastJobShown !== j) { S.lastJobShown = j; S.dtab = S.dtab || {}; S.dtab.urdf = "result"; }   // (a finished build: its result shown)
   return [
     row(h("button", { class: "vw-btn primary", id: "createurdf", disabled: (j && j.state === "running") || (S.toStudio && !studioCheck().ok), onclick: async () => {
+      if (!(await dkSync())) return;   // (what was changed in the editor's view first)
       S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
       try { await api("/api/export", { ...o, studio: S.toStudio ? S.studioFolder : null, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
     } }, S.toStudio ? "Create, validate and write the project" : "Create and validate")),
@@ -1373,6 +1378,7 @@ function studioBody() {
   if (r && S.lastStudioShown !== j) { S.lastStudioShown = j; S.dtab = S.dtab || {}; S.dtab.studio = "result"; }
   return [
     row(h("button", { class: "vw-btn primary", disabled: !chk.ok || (j && j.state === "running"), onclick: async () => {
+      if (!(await dkSync())) return;   // (what was changed in the editor's view first)
       S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
       try { await api("/api/export", { ...o, studio: S.studioFolder, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
     } }, "Create the URDF and write the project")),
@@ -1394,35 +1400,213 @@ function studioBody() {
 }
 
 function editBody() {
-  return [grp("In SolidCraft's editor (a new tab)", h("ol", { class: "dl-steps" },
-      h("li", {}, h("a", { class: "vw-btn small", href: "/api/step", download: "" }, "Download the STEP"), " ", h("span", { class: "vw-hint" }, $("file").textContent)),
-      h("li", {}, h("button", { class: "vw-btn small", disabled: !S.scweb, onclick: () => window.open("/solidcraft/", "_blank") }, "Open SolidCraft"), " drag the STEP into it; edit the parts and the assembly; File → Export STEP.",
-        S.scweb ? null : h("div", { class: "vw-hint" }, "Its web editor is not installed here: python tools/get_solidcraft.py --web")),
-      h("li", {}, h("button", { class: "vw-btn small primary", onclick: () => $("upfile").click() }, "Load the edited STEP…"), " ", h("span", { class: "vw-hint", id: "upsay" }, S.upsay || ""))),
-    h("div", { class: "vw-hint" }, "SolidCraft's web editor takes a file only from you (a drop, or its Open): no page can hand it one, so the STEP goes through your computer.")),
-    grp("In place, on this computer", h("div", { class: "vw-hint" }, "SolidCraft's desktop app (or any CAD program) editing this file and saving over it: model-crafter reads it again by itself."),
-      h("code", { class: "dl-path" }, $("file").title || "")),
-    S.report ? grp(`Opened ${S.report.file}`, h("div", {}, `${S.report.kept} of the robot's parts found again${S.report.split ? ` (${S.report.split} split into several solids)` : ""}${S.report.lost.length ? `, ${S.report.lost.length} not found (left out of their links):` : ": none lost."}`),
-      S.report.lost.length ? h("div", { class: "vw-hint" }, S.report.lost.slice(0, 40).join(", ")) : null) : null];
+  if (DK.on) return [dkBody(), editState(), diffGroup()];
+  const r = S.report, why = scWhyNot(), off = !!why || !S.loaded || !!S.editing;
+  return [grp("Here, in SolidCraft's editor", h("div", { class: "dl-selbox" + (S.sel.length ? " live" : "") }, S.sel.length ? `${S.sel.length} selected` : "Select the parts to edit in the Assembly navigator or the 3D view"), S.sel.length ? selNames() : null,
+      row(h("button", { class: "vw-btn small primary", disabled: off || !S.sel.length, onclick: () => scOpen([...S.sel]) }, S.sel.length > 1 ? `Edit the ${S.sel.length} selected parts` : "Edit the selected part"), h("button", { class: "vw-btn small", disabled: off, onclick: () => scOpen(null) }, "Edit the whole STEP")),
+      h("div", { class: "vw-hint" }, why || "The editor opens over this page. Save back to the robot: a new version opens here, the links kept; Undo Edit opens the one before. Selected parts open where they are in the assembly, without the rest, and only the ones you change are replaced: the quick way. The whole STEP takes minutes when it is big (26 MB in 8 parts: about 2; 35 MB in 326 parts: about 7).")),
+    editState(),
+    diffGroup(),
+    r && !S.diff ? grp(`Opened ${r.file}`, h("div", {}, `${r.kept} of the robot's parts found again${r.split ? ` (${r.split} split into several solids)` : ""}${r.lost.length ? `, ${r.lost.length} not found (left out of their links):` : ": none lost."}`),
+      r.lost.length ? h("div", { class: "vw-hint" }, r.lost.slice(0, 40).join(", ")) : null) : null,
+    h("details", { open: !!why }, h("summary", {}, "By hand: another tab, or another CAD program"),
+      h("ol", { class: "dl-steps" },
+        h("li", {}, h("a", { class: "vw-btn small", href: "/api/step", download: "" }, "Download the STEP")),
+        h("li", {}, h("button", { class: "vw-btn small", disabled: !S.scweb, onclick: () => window.open("/solidcraft/", "_blank") }, "Open SolidCraft"), " drag the STEP into it; edit; File → Export STEP."),
+        h("li", {}, h("button", { class: "vw-btn small", onclick: () => $("upfile").click() }, "Load the edited STEP…"), " ", h("span", { class: "vw-hint", id: "upsay" }, S.upsay || ""))),
+      h("div", { class: "vw-hint" }, "Or on this computer: a CAD program that saves over this file; model-crafter reads it again by itself."),
+      h("code", { class: "dl-path" }, $("file").title || ""))];
 }
+function diffGroup() {   // what the last edit in SolidCraft made of the parts
+  const d = S.diff; if (!d) return null;
+  const list = (a) => a.slice(0, 30).join(", ") + (a.length > 30 ? ` and ${a.length - 30} more` : "");
+  const lost = (S.report && S.report.lost) || [];
+  return grp(`What the edit changed: ${d.file}`,
+    d.changed.length ? h("table", { class: "vw-table" }, h("tr", {}, h("th", {}, "Part"), h("th", {}, "Volume, cm³"), h("th", {}, "Middle moved, mm")),
+      ...d.changed.slice(0, 40).map((c) => h("tr", {}, h("td", {}, c.name), h("td", {}, `${fmt(c.from_cm3, 2)} → ${fmt(c.to_cm3, 2)}`), h("td", {}, c.moved_mm > 0.1 ? fmt(c.moved_mm, 1) : "–")))) : h("div", {}, "No part changed its volume or place."),
+    d.changed.length > 40 ? h("div", { class: "vw-hint" }, `and ${d.changed.length - 40} more`) : null,
+    d.added.length ? h("div", {}, `New, in no link yet: ${list(d.added)}`) : null,
+    d.gone.length ? h("div", {}, `Gone: ${list(d.gone)}`) : null,
+    lost.length ? h("div", { class: "mc-warn" }, `Left out of their links: ${list(lost)}`) : null,
+    d.given.length ? h("div", { class: "mc-warn" }, `Mass or inertia given by hand, so it does not follow the new shape: ${list(d.given)}. Check it in the link.`) : null,
+    h("div", { class: "vw-hint" }, `${d.same} parts unchanged (volumes within 0.05 %). Joints stay where they were: check them if a bore or a part was moved. If a part you did not touch is listed, SolidCraft wrote it differently: Undo Edit.`),
+    row(h("button", { class: "vw-btn small", onclick: undoEdit }, "Undo Edit")));
+}
+
+// ---------------------------------------------------------------- SolidCraft's web editor over the page (docs/edit-in-place.md)
+// It is served from this address, so the page answers what it asks the browser for: its file picker gets the open STEP, and the
+// download link of its export comes here. Tried with its version 0.62, the view (dock.js) with 0.76.0.
+const SC = {};
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+function scWhyNot() {
+  if (!S.scweb) return "SolidCraft's web editor is not installed here: python tools/get_solidcraft.py --web";
+  if (!window.isSecureContext || !navigator.storage || !navigator.storage.getDirectory) return "The browser hands files to the editor only on a localhost or an https address. Here: by hand, below.";
+  return "";
+}
+function scSay(text, busy) {
+  $("scsay").textContent = text; $("sced").classList.toggle("busy", !!busy); $("scsave").disabled = !!busy || !SC.in;
+}
+// an editor in a frame, C (SC: over the page; DK in dock.js: the SolidCraft view): {run: counted up when it is closed, win, asked, handle, taking}
+function scKey(key, code, ctrlKey, C = SC) {
+  const F = C.win; F.focus();
+  for (const t of ["keydown", "keyup"]) (F.document.activeElement || F.document).dispatchEvent(new F.KeyboardEvent(t, { key, code, ctrlKey: !!ctrlKey, bubbles: true, cancelable: true }));
+}
+const scRun = (cmd, args = {}, C = SC) => C.win.solidcraft.execute(cmd, args);
+async function scUntil(what, test, seconds, C = SC) {
+  const run = C.run, end = Date.now() + seconds * 1000;
+  for (;;) {
+    if (C.run !== run) throw new Error("closed");
+    if (await test()) return;
+    if (Date.now() > end) throw new Error(`${what} (${seconds} s)`);
+    await wait(100);
+  }
+}
+async function scForget() {   // the files handed to the editor before, and its "recent" entries of them, taken away: its start page draws a picture
+  // of each recent design, and with the reBot's that was a page standing still for more than 40 s at every start but the first (0.76.0)
+  const base = $("file").textContent.replace(/\.[^.]*$/, "").replace(/\.e\d+$/, "").replace(/[^\w\-.]/g, "_");
+  let handed = []; try { handed = JSON.parse(localStorage.getItem("mc-handed")) || []; } catch (e) { /* none */ }
+  const mine = (n) => handed.includes(n) || (n.startsWith(base) && /^(\.e\d+)?\.sc$/.test(n.slice(base.length)));   // (what a person saved there under another name stays)
+  try {
+    const dir = await navigator.storage.getDirectory(), names = [];
+    for await (const [n, f] of dir.entries()) if (f.kind === "file" && mine(n)) names.push(n);
+    for (const n of names) await dir.removeEntry(n).catch(() => {});
+    const p = JSON.parse(localStorage.getItem("solidcraft.prefs") || "null");
+    if (p && Array.isArray(p.recent)) {
+      const gone = p.recent.filter((f) => mine(String(f).split("/").pop()));
+      if (gone.length) { p.recent = p.recent.filter((f) => !gone.includes(f)); for (const f of gone) if (p.recent_opened_at) delete p.recent_opened_at[f]; localStorage.setItem("solidcraft.prefs", JSON.stringify(p)); }
+    }
+    localStorage.setItem("mc-handed", "[]");
+  } catch (e) { /* no storage: nothing was left there */ }
+}
+async function scStart(frame, C) {   // the editor loaded into the frame, what it asks the browser for answered here
+  await scForget();
+  frame.src = "/solidcraft/";
+  await scUntil("the editor did not load", () => frame.contentWindow.location.pathname === "/solidcraft/" && frame.contentDocument.head, 30, C);
+  const F = C.win = frame.contentWindow;
+  F.__mcPick = () => { C.asked = true; return C.handle; };
+  F.eval("{ const own = window.showOpenFilePicker; window.showOpenFilePicker = async (o) => { const f = window.__mcPick(); return f ? [f] : own.call(window, o); }; }");   // (SolidCraft takes only the frame's own promise and list)
+  const blobs = new F.Map(), url = F.URL.createObjectURL, click = F.HTMLElement.prototype.click;
+  F.URL.createObjectURL = (b) => { const u = url.call(F.URL, b); if (C.taking) blobs.set(u, b); return u; };
+  F.HTMLElement.prototype.click = function () {   // (only while scGrab waits: its own exports go to the downloads as ever)
+    const b = C.taking && this.download && blobs.get(this.href);
+    if (b) { const take = C.taking; C.taking = null; blobs.clear(); take(b); return; }
+    click.call(this);
+  };
+  await scUntil("the editor did not start", () => F.solidcraft && !F.document.querySelector("#solidcraft_loading"), 120, C);
+}
+async function scHand(bytes, name, C) {   // a file into the browser's private storage: its handle, for the editor's Open
+  const F = C.win, dir = await F.navigator.storage.getDirectory(), file = await dir.getFileHandle(name, { create: true }), w = await file.createWritable();
+  await w.write(bytes); await w.close();
+  try { localStorage.setItem("mc-handed", JSON.stringify([...new Set([...(JSON.parse(localStorage.getItem("mc-handed")) || []), name])])); } catch (e) { /* found by its name */ }
+  return file;
+}
+async function scAsk(handle, C) {   // the editor made to ask for a file, and given that one
+  C.handle = handle; C.asked = false;
+  let last = 0;
+  await scUntil("the editor did not ask for the file: keep this tab in front, close and try again", () => { if (!C.asked && Date.now() - last > 500) { last = Date.now(); scKey("o", "KeyO", true, C); } return C.asked; }, 40, C);
+  C.handle = null;   // (from here its Open asks the person)
+}
+async function scGrab(cmd, args, C, seconds = 20) {   // a command that writes a file -> [its answer, the file]
+  const got = new Promise((r) => { C.taking = r; });
+  try {
+    const res = await scRun(cmd, args, C), blob = await Promise.race([got, wait(seconds * 1000).then(() => null)]);
+    if (!blob || (res && res.bytes && res.bytes !== blob.size)) throw new Error("the editor's file did not come through");
+    return [res, blob];
+  } finally { C.taking = null; }
+}
+async function scEscape(C) {   // (its Open dialog, then its start page closed)
+  for (let i = 0; i < 6; i++) { scKey("Escape", "Escape", false, C); await wait(300); if (!(await scRun("document.list", {}, C)).start_page) break; }
+}
+async function scOpen(ids) {   // ids: these parts only; null: the whole file
+  if ($("sced") || !S.loaded || scWhyNot()) return;
+  const run = SC.run = (SC.run || 0) + 1, name = (ids ? "parts.step" : $("file").textContent).replace(/[^\w\-.]/g, "_"), at = "/upload/" + name;
+  const what = ids ? `${ids.length === 1 ? label(S.byId.get(ids[0])) : `${ids.length} parts`} of ${$("file").textContent}` : $("file").textContent;
+  Object.assign(SC, { ids, path: $("file").title, in: false, asked: false, taking: null, handle: null });
+  const frame = h("iframe", { id: "scframe", title: "SolidCraft" });
+  document.body.append(h("div", { id: "sced" }, h("div", { class: "sc-bar" }, h("b", { title: what }, what), h("span", { id: "scsay" }),
+    h("button", { class: "vw-btn small primary", id: "scsave", disabled: true, onclick: scSave }, "Save back to the robot"), h("button", { class: "vw-btn small", onclick: scClose }, "Close")), frame));
+  const ok = () => SC.run === run;
+  const bytes = ids ? vw.api("/api/take_parts", { ids }).then((r) => new Blob([Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0))]))
+    : fetch("/api/step").then((r) => { if (!r.ok) throw new Error(`the STEP could not be read (${r.status})`); return r.blob(); });
+  bytes.catch(() => {});   // (told below, when it is waited for)
+  try {
+    scSay("Starting the editor…", true);
+    await scStart(frame, SC);
+    const F = SC.win;
+    scSay(ids ? "Taking the parts out of the STEP…" : "Handing it the STEP…", true);
+    const step = await bytes;
+    if (!ok()) return;
+    const file = await scHand(step, name, SC);
+    if (!ok()) return;
+    scSay(`SolidCraft is reading the STEP (${fmt((await file.getFile()).size / 1e6)} MB). A big file takes minutes, and this page stands still meanwhile: leave it, also if the browser asks.`, true);
+    await wait(150);   // (drawn before the page stands still)
+    await scAsk(file, SC);
+    const t0 = Date.now();
+    for (;;) {   // (the picked file is there a moment after it was asked for)
+      try { await scRun("file.insert_step", { path: at, body_names: "product" }); break; } catch (e) {
+        if (!ok()) return;
+        if (!/no such file/.test(String(e.message || e)) || Date.now() - t0 > 30000) throw e;
+        await wait(300);
+      }
+    }
+    if (!ok()) return;
+    await scEscape(SC);
+    await scRun("view.fit").catch(() => {});
+    if (!ok()) return;
+    SC.revision = (await F.solidcraft.inspect()).revision; SC.in = true;
+    scSay(ids ? "Edit the shapes, then save them back. Keep the names of the components (…__p12): by them each part goes back to its place." : "Edit the shapes, then save them back. Keep the parts' names: the links find them by name.");
+  } catch (e) { if (ok()) scSay(`Not opened: ${String(e.message || e).split("\n")[0]}`); }
+}
+async function scSave() {
+  if (!SC.in || SC.saving) return;
+  const run = SC.run; SC.saving = true;
+  const file = SC.ids ? "parts.step" : $("file").textContent;
+  try {
+    scSay("SolidCraft is writing the STEP…", true);
+    const [res, blob] = await scGrab("file.export_step", { path: "/downloads/" + file.replace(/[^\w\-.]/g, "_") }, SC);
+    if (SC.run !== run) return;
+    if (res && res.skipped && res.skipped.length && !confirm(`SolidCraft left ${res.skipped.length} bodies out of the STEP. Save it back without them?`)) { scSay("Not saved."); return; }
+    const put = SC.ids ? new Promise((yes, no) => { SC.putBack = (d) => { if (d.state === "running") scSay(`Putting the parts back: ${d.log}`, true); else (d.state === "done" ? yes : no)(new Error(d.log)); }; }) : null;
+    if (put) put.catch(() => {});
+    S.awaitDiff = true;
+    await sendChunks(new File([blob], file), { edited: true, path: SC.path, ...(SC.ids ? { ids: SC.ids } : {}) }, (pc) => scSay(`Saving it back: ${pc} %`, true));
+    if (put) await put;   // (the editor stays open until the parts are in the assembly)
+    scEnd(); cue("Opening the edited STEP…");
+  } catch (e) { if (SC.run === run) scSay(`Not saved: ${String(e.message || e).split("\n")[0]}`); S.awaitDiff = false; } finally { SC.taking = null; SC.putBack = null; SC.saving = false; }
+}
+async function scClose() {
+  if (SC.saving) return;
+  if (SC.in) {
+    const now = await Promise.race([SC.win.solidcraft.inspect().catch(() => null), wait(1500)]);
+    if ((!now || now.revision !== SC.revision) && !confirm("Close the editor? What was changed there and not saved back is lost.")) return;
+  }
+  scEnd();
+}
+function scEnd() { SC.run++; SC.win = null; SC.in = false; SC.handle = null; const el = $("sced"); if (el) el.remove(); }
+
 function openBody() {
   return [grp("A STEP on this computer", row(h("input", { type: "text", id: "openpath", placeholder: "/path/to/assembly.step", style: "flex: 1" }),
       h("button", { class: "vw-btn small", onclick: async () => { const path = $("openpath").value.trim(); if (path) await api("/api/open", { path }); } }, "Open"))),
     grp("A STEP from yours", row(h("button", { class: "vw-btn small primary", onclick: () => $("upfile").click() }, "Choose a file…"), h("span", { class: "vw-hint", id: "upsay" }, S.upsay || ""))),
     h("div", { class: "vw-hint" }, "The robot's links are carried over to the new file's parts (by name, volume and place).")];
 }
+async function sendChunks(file, more, tell) {   // -> the last answer
+  const CH = 3 << 20, n = Math.max(1, Math.ceil(file.size / CH));
+  let r = null;
+  for (let k = 0; k < n; k++) {
+    tell(Math.round((100 * k) / n));
+    const bytes = new Uint8Array(await file.slice(k * CH, (k + 1) * CH).arrayBuffer());
+    let bin = ""; for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    r = await api("/api/upload", { name: file.name, index: k, count: n, data: btoa(bin), ...more });
+  }
+  return r;
+}
 async function uploadStep(file) {
   if (!file) return;
-  const CH = 3 << 20, n = Math.max(1, Math.ceil(file.size / CH));
   const tell = (t) => { S.upsay = t; const el = $("upsay"); if (el) el.textContent = t; cue(t); };
   try {
-    for (let k = 0; k < n; k++) {
-      tell(`sending ${file.name}: ${Math.round((100 * k) / n)} %`);
-      const bytes = new Uint8Array(await file.slice(k * CH, (k + 1) * CH).arrayBuffer());
-      let bin = ""; for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
-      const r = await api("/api/upload", { name: file.name, index: k, count: n, data: btoa(bin), keep: !!S.upKeep });
-      if (r.path && S.upKeep) { (S.fp || (S.fp = {}))[S.upKeep] = r.path; tell(`${file.name} kept: ready to ${S.upKeep}`); renderDialog(); }
-    }
+    const r = await sendChunks(file, { keep: !!S.upKeep }, (pc) => tell(`sending ${file.name}: ${pc} %`));
+    if (r.path && S.upKeep) { (S.fp || (S.fp = {}))[S.upKeep] = r.path; tell(`${file.name} kept: ready to ${S.upKeep}`); renderDialog(); }
   } catch (e) { tell(`not taken: ${e.message || e}`); }
   S.upKeep = null;
   $("upfile").value = "";
@@ -1431,6 +1615,7 @@ async function uploadStep(file) {
 // ================================================================ assembly edits (on the server: a new STEP version, opened, the links carried over)
 async function runEdit(ops, what) {
   if (S.editing) return;
+  if (DK.dirty) { cue("Changes made in the editor's view are not in the robot yet: press Update the robot over that view first."); return; }
   S.editing = true; S.editSay = `${what}: starting…`; renderDialog(); cue(S.editSay);
   try { await api("/api/edit", { ops }); } catch (e) { S.editing = false; S.editSay = `not done: ${e.message || e}`; renderDialog(); }
 }
@@ -1491,6 +1676,7 @@ async function undoEdit() {
   const r = await api("/api/edits"); const last = (r.edits || []).slice(-1)[0];
   if (!last) { cue("No edit to undo."); return; }
   if (!confirm(`Undo the last edit (${last.summary || "an edit"}, ${last.time})? The version before it opens, with the robot as it was.`)) return;
+  if (DK.dirty && !confirm(`Undo the last edit? What was changed in the ${dkName()} view since then is lost.`)) return;
   await api("/api/edit_undo", {}); cue("Opening the version before the edit…");
 }
 
@@ -1510,7 +1696,7 @@ function jointRow(j) {   // one joint: its name, a slider and a number for its t
   const lo = j.lo == null ? -180 : j.lo, hi = j.hi == null ? 180 : j.hi, k = S.spec.links.findIndex((L) => L.name === j.link);
   const send = (v) => simSend(j.name, +v), off = !!j.follows;   // (one that mimics another moves with it)
   return h("div", { class: "jp-row", title: `${j.name} moves ${j.link}: ${jfmt(j, lo)} to ${jfmt(j, hi)}` },
-    h("span", { class: "jn", style: `color:${rgb(k)}`, onclick: () => goLink(k), title: `its link in the Robot navigator${off ? ` · follows ${j.follows}` : ""}` }, j.name),
+    h("span", { class: "jn", style: `--c:${rgb(k)}`, onclick: () => goLink(k), title: `its link in the Robot navigator${off ? ` · follows ${j.follows}` : ""}` }, j.name),
     h("input", { type: "range", min: lo, max: hi, step: (hi - lo) / 1000 || 0.1, value: j.target, "data-jr": j.name, disabled: off,
       oninput: (e) => { S.dragging = j.name; if (S.follow !== false) send(e.target.value); const n = document.querySelector(`[data-jn="${j.name}"]`); if (n) n.value = (+e.target.value).toFixed(1); },
       onchange: (e) => { S.dragging = null; send(e.target.value); } }),
@@ -1569,7 +1755,7 @@ const ICONS = {
 };
 function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"), p = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "#1f5fb8"); svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "#9cc7f5"); svg.setAttribute("stroke-width", "1.6");
   svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round"); p.setAttribute("d", ICONS[name] || ICONS.add); svg.append(p); return svg;
 }
 const VIEWNAME = { front: "Front", back: "Back", left: "Left", right: "Right", top: "Top", bottom: "Bottom", iso: "Iso", iso2: "Iso ↙" };
@@ -1603,23 +1789,24 @@ function shell() {
   for (const b of document.querySelectorAll("#rbtabs button")) b.addEventListener("click", () => rbTab(b.dataset.rb));
   rbTab(localStorage.getItem("mc-rb") || "assembly");
   const cmd = {
-    config: () => { S.configs = null; openDialog("config"); }, open: () => openDialog("open"), edit: () => openDialog("edit"), explode: () => openDialog("explode"),
+    config: () => { S.configs = null; openDialog("config"); }, open: () => openDialog("open"), edit: () => openDialog("edit"), explode: () => { dkLeave("The exploded view is"); openDialog("explode"); },
     fromsubs: linksFromSubs, autojoints: jointsFromAxes, newlink: () => newLink(S.sel),
     editlink: () => openDialog("link", S.openLink), editjoint: () => openDialog("joint", S.openLink),
     axpick: () => axPickOn(!S.axPick),
     joints: () => openDialog("joints"), simhome: () => sim("home"), simsweep: () => sim("sweep"), simrandom: () => sim("random"), simoff: () => sim("off"),
-    colourlinks: () => tintMode(S.tint === "links" || S.tint === true ? false : "links"),
-    colourparts: () => tintMode(S.tint === "colors" ? false : "colors"),
+    colourlinks: () => dkLeave("The links' colours are shown") || tintMode(S.tint === "links" || S.tint === true ? false : "links"),
+    colourparts: () => dkLeave("The part colours are shown") || tintMode(S.tint === "colors" ? false : "colors"),
     studio: () => openDialog("studio"),
     arrows: () => { const o = ["auto", "all", "open", "off"]; S.arrows = o[(o.indexOf(S.arrows) + 1) % 4]; arrowsSync(); cue(`Joint arrows: ${{ auto: "as the step needs (the open joint while editing, every joint otherwise)", open: "the open joint", all: "every joint", off: "none" }[S.arrows]}.`); },
     measure: () => openDialog("measure"), mass: () => openDialog("mass"), review: () => openReview(),
-    tempaxes: () => { S.axAll = !S.axAll; document.querySelector('[data-cmd="tempaxes"]').classList.toggle("on", S.axAll); axLines(); },
+    tempaxes: () => { dkLeave("Axes are drawn"); S.axAll = !S.axAll; document.querySelector('[data-cmd="tempaxes"]').classList.toggle("on", S.axAll); axLines(); },
     urdf: () => openDialog("urdf"),
     adelete: () => openDialog("adelete"), amove: () => openDialog("amove"), areplace: () => openDialog("areplace"), ainsert: () => openDialog("ainsert"), aundo: undoEdit,
   };
   for (const b of document.querySelectorAll(".rb-big[data-cmd]")) b.addEventListener("click", () => { const f = cmd[b.dataset.cmd]; if (f) f(); });
   for (const b of document.querySelectorAll("#navbar [data-nav]")) b.addEventListener("click", () => nav(b.dataset.nav));
   viewEl.append($("isobar"), $("exbar"), $("pickbar"), $("simbar"));
+  dkShell(viewEl);
   for (const b of hud.querySelectorAll("[data-hud]")) b.addEventListener("click", () => {
     const v = b.dataset.hud;
     if (v === "axes") { S.axForce = !S.axForce; b.classList.toggle("on", S.axForce); viewRules(); cue(S.axForce ? "Detected axes: shown everywhere." : "Detected axes: while exploring the assembly or editing a link, a joint."); return; }
@@ -1646,9 +1833,9 @@ function shell() {
   if (sp) sp.addEventListener("pointerdown", (e) => {
     e.stopImmediatePropagation();
     sp.setPointerCapture(e.pointerId); sp.classList.add("drag"); body.classList.add("vw-dragging");
-    const move = (m) => body.style.setProperty("--vw-panel", Math.max(300, Math.min(window.innerWidth - 220, m.clientX)) + "px");
+    const move = (m) => body.style.setProperty("--vw-panel", Math.max(300, Math.min(window.innerWidth - 220, DK.on ? window.innerWidth - m.clientX : m.clientX)) + "px");   // (beside SolidCraft the panel is on the right)
     const up = () => { sp.removeEventListener("pointermove", move); sp.removeEventListener("pointerup", up); sp.classList.remove("drag"); body.classList.remove("vw-dragging");
-      localStorage.setItem("vw-panel-width", parseInt(getComputedStyle(body).getPropertyValue("--vw-panel"))); };
+      localStorage.setItem(DK.on ? "mc-side-width" : "vw-panel-width", parseInt(getComputedStyle(body).getPropertyValue("--vw-panel"))); };
     sp.addEventListener("pointermove", move); sp.addEventListener("pointerup", up);
   }, true);
 }
@@ -1665,13 +1852,18 @@ document.addEventListener("DOMContentLoaded", () => {
   $("axtree").addEventListener("change", renderTree);
   $("upfile").addEventListener("change", (e) => uploadStep(e.target.files[0]));
   vw.on("status", (d) => say(d.text, d.loaded ? "ok" : ""));
-  vw.on("reloading", (d) => { S.loaded = false; say(`opening ${d.file}…`); cue(`Opening ${d.file}: reading and meshing (a few minutes for a new file).`); });
-  vw.on("loaded", async (d) => { S.upsay = ""; S.urdfOpts = null; S.studioFolder = null; S.refCmp = null; if (d.report) S.report = { ...d.report, file: d.file }; const edited = S.robotSaid && S.robotSaid.length; await load(); if (d.report && S.dlg) renderDialog(); else if (d.report && !edited) cue(`Opened ${d.file}: ${d.report.kept} of the robot's parts carried over, ${d.report.lost.length} not found.`); });
-  vw.on("edit", (d) => { S.editSay = d.log; S.editing = d.state === "running"; if (d.robot) S.robotSaid = d.robot; cue(d.log); if (S.dlg) renderDialog(); });
+  vw.on("reloading", (d) => { S.loaded = false; say(`opening ${d.file}…`); cue(`Opening ${d.file}: reading it (a new file: some seconds, a minute or more for a big one).`); });
+  vw.on("loaded", async (d) => { S.upsay = ""; S.urdfOpts = null; S.studioFolder = null; S.refCmp = null; if (d.report) S.report = { ...d.report, file: d.file }; const edited = S.robotSaid && S.robotSaid.length; await load();
+    if (S.dlg && S.dlg.snap) S.dlg.snap = JSON.stringify(S.spec);   // (the parts are numbered anew: Cancel goes back to this)
+    dkLoaded(d);
+    if (d.failed) { S.awaitDiff = false; cue(d.failed); return; }
+    if (d.diff && S.awaitDiff) { S.awaitDiff = false; S.editSay = null; openDialog("edit"); cue(`Opened ${d.file}: ${d.diff.changed.length} parts changed, ${d.diff.added.length} new, ${d.diff.gone.length} gone.`); return; }
+    if (d.report && S.dlg) renderDialog(); else if (d.report && !edited) cue(`Opened ${d.file}: ${d.report.kept} of the robot's parts carried over, ${d.report.lost.length} not found.`); });
+  vw.on("edit", (d) => { if (SC.putBack) SC.putBack(d); dkEdit(d); S.editSay = d.log; S.editing = d.state === "running"; if (d.robot) S.robotSaid = d.robot; cue(d.log); if (S.dlg) renderDialog(); });
   vw.on("view", (d) => { const was = S.sel.join(","); viewSync(d); if (S.sel.join(",") !== was) { renderAll(); if (S.sel.length === 1) reveal(S.sel[0]); } });
   vw.on("axis_picked", axisPicked);
   vw.on("colors", () => loadColours());
-  vw.on("sim", (d) => { const was = S.sim && S.sim.running; S.sim = d; simLive(); if (S.nav === "robot" && !S.dragging && was !== d.running) renderLinkCard(); });
+  vw.on("sim", (d) => { const was = S.sim && S.sim.running; S.sim = d; simLive(); dkMove(); if (S.nav === "robot" && !S.dragging && was !== d.running) renderLinkCard(); });
   $("simpanel").addEventListener("click", () => openDialog("joints"));
   $("simhome").addEventListener("click", () => sim("home"));
   $("simoff").addEventListener("click", () => sim("off"));

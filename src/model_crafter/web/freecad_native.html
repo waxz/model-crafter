@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>FreeCAD</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#2e3440;font:14px system-ui,sans-serif;color:#d8dee9}
+#screen{position:absolute;inset:0}#say{position:absolute;inset:auto 0 45% 0;text-align:center;pointer-events:none}</style></head>
+<body><div id="screen"></div><div id="say"></div>
+<script type="module">
+// The window of the FreeCAD that runs on this machine (freecad_native.py), in model-crafter's FreeCAD view. The page asks for FreeCAD's
+// functions at the server itself; from here it only hears {mc: "screen", up} and {mc: "save"} (Ctrl + S).
+import RFB from "/freecad-native/novnc/core/rfb.js";
+const say = (m) => window.parent.postMessage(m, location.origin), text = (t) => { document.getElementById("say").textContent = t; };
+let rfb = null, tries = 0;
+function join() {
+  rfb = new RFB(document.getElementById("screen"), `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/freecad-native/ws`, { shared: true });
+  rfb.resizeSession = true; rfb.scaleViewport = false; rfb.background = "#2e3440";
+  const far = !/^(localhost|127\.|\[::1\])/.test(location.host);
+  rfb.qualityLevel = far ? 6 : 9; rfb.compressionLevel = far ? 2 : 0;   // (on this machine the bytes cost nothing, the packing does)
+  rfb.addEventListener("connect", () => { tries = 0; text(""); say({ mc: "screen", up: true }); rfb.focus(); });
+  rfb.addEventListener("disconnect", () => {
+    rfb = null; say({ mc: "screen", up: false });
+    if (++tries > 5) { text("FreeCAD's window is gone."); return; }
+    text("Connecting to FreeCAD's window…"); setTimeout(join, 400 * tries);
+  });
+}
+window.addEventListener("keydown", (e) => {   // (before FreeCAD has it)
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === "KeyS") { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) say({ mc: "save" }); }
+}, true);
+window.addEventListener("pointerdown", () => rfb && rfb.focus(), true);
+join();
+</script></body></html>

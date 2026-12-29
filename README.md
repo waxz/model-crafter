@@ -8,6 +8,10 @@ A STEP assembly in the browser, made into a robot. One local web page: the 3D vi
 python -m model_crafter ARM.step [--out DIR] [--port 8300]
 ```
 
+The page opens, reads and writes files as you. On this machine only (the default) it asks for nothing. With `--host` for other machines or
+`--allowed-hosts` (a tunnel) it asks for a key: open the address it prints (`…/?key=…`) once in each browser. The key is new at each start,
+or `$MODEL_CRAFTER_KEY`. Without https the key and the files travel unencrypted.
+
 ![The workflow bar under the ribbon, the Robot navigator with its marks, the joints' axes in the 3D view](docs/images/1-overview.png)
 
 | | |
@@ -193,11 +197,30 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
   all moved takes its joint, frame, given inertia, correction and tool point along (the links on it stay unless they are moved too); one
   moved in part keeps its joint, and the cue line says so. A part inside a sub-assembly that is placed more than once is refused: the edit
   would change every copy.
-- **Edit** (the round trip with [SolidCraft](https://github.com/tangency-labs/solidcraft)): *Download STEP*, *Edit in SolidCraft*
-  (its web editor, served by model-crafter on the same port, in a new tab: drag the STEP in, edit the parts and the assembly,
-  File → Export STEP), *Load Edited STEP* (uploaded in chunks), or *Open STEP…* by its path (SolidCraft's desktop app). The open
+- **The SolidCraft view** (*✎ SolidCraft* over the 3D view): the editor fills the window, model-crafter is one side panel on its right (commands,
+  workflow, navigators, the open command; dragged wider, or folded away with ▸), in the same dark look. A
+  part selected in the tree is selected there and the other way round, isolated parts too; the joint panel moves the parts there. Edit
+  shapes, move, delete or add parts: the bar counts what is not in the robot yet, and *Create URDF* takes it along (*Update the robot*
+  does only that), the links kept, with no saving back by hand. *Fast viewer* goes back. The first time, a STEP is converted once
+  (the 35 MB reBot: about 2 minutes); after that it opens in about 25 s. Needs SolidCraft's web editor and its command line.
+- **The FreeCAD view** (*✎ FreeCAD* beside it): the same side panel and the same way of saving, with FreeCAD 1.1 running in the browser as
+  the editor ([freecad-web](https://github.com/Virtastic/freecad-web), LGPL). It reads the STEP itself (no conversion before; the 35 MB reBot
+  opens in 40–60 s). Select a part and press *Edit this part*: FreeCAD's sketches, pockets, pads and fillets then work on it where it is; a part
+  that is used many times is changed in all its places or only in this one, as you choose. Moving, deleting and new solids work without.
+  Ctrl+S or *Update the robot* puts the changes into the robot, *Create URDF* does it by itself. Install once with
+  `python tools/get_freecad.py` (443 MB). Needs Chrome or Edge 137 or newer. **Reloading the page loses what is not in the robot yet.**
+- **The same view with FreeCAD on this machine** (Linux or WSL; recommended): `python tools/get_freecad_native.py` once (785 MB, no root), then *✎ FreeCAD*
+  uses it by itself: FreeCAD runs here and the page shows its window. The browser holds only a picture; FreeCAD and the reBot take about 1 GB
+  here. A reload of the page loses nothing, stopping model-crafter does. In WSL it asks first when Windows has less than 2.5 GB of
+  memory left: when that runs out, WSL is stopped with everything in it. `?fcweb` in the address: the browser's FreeCAD; `MC_FREECAD_GL=cpu`: not
+  drawn by the graphics card.
+- **Edit in SolidCraft** (the shapes, with [SolidCraft](https://github.com/tangency-labs/solidcraft)'s web editor): *Edit the
+  selected parts* opens them in the editor over the page, where they are in the assembly and without the rest; *Save back to the robot* puts
+  the changed ones into the assembly and opens it as a new version, the links kept, with a list of what changed; Undo Edit opens the one
+  before. *Edit the whole STEP* does it with every part (minutes for a big file). No download or upload; a localhost or https address is needed ([docs/edit-in-place.md](docs/edit-in-place.md)). By hand: *Download the STEP*, edit it anywhere, *Load the
+  edited STEP*, or *Open STEP…* by its path. The open
   file is watched: saved over, it is read again. The robot's links keep their parts: each part found again by name, volume and
-  place, a renamed part by volume and place, a part written as several solids by the solids inside its box whose volumes add up;
+  place, a renamed part by volume and place, a reshaped part by its name (when only one part can be meant), a part written as several solids by the solids inside its box whose volumes add up;
   what is not found is reported and left out of its link.
 
 | engine | masses and inertias | URDF links | needs |
@@ -245,7 +268,7 @@ The round trip (2026-12-27): SolidCraft's command line deleted one linked part (
 69 MB STEP, 336 parts: SolidCraft writes each solid of a multi-solid part as a part of its own, named SOLID). Loaded in the page
 (uploaded, then again by its path): 70 of the robot's 71 parts found again, 5 of them split into several solids, the handle
 reported missing; the URDF from it passed every check. Saving over the open file (touched) read it again by itself in about a
-minute. SolidCraft's web editor opened from the page with its API; editing in it by hand was not tried here.
+minute.
 
 Editing the STEP in place without a download: what was tried and what works, [docs/edit-in-place.md](docs/edit-in-place.md).
 

@@ -79,7 +79,7 @@ def main(argv=None) -> int:
     step = Path(a.step).expanduser()
     out = Path(a.out).expanduser() if a.out else Path.cwd() / f"{step.stem}_robot"
     c = serve(step, out, a.host, a.port, a.spec, [h for h in a.allowed_hosts.split(",") if h.strip()])
-    print(f"model-crafter: {c.ui.url}  ({step.name} -> {out})", flush=True)
+    print(f"model-crafter: {c.ui.url}{'/?key=' + c.ui.key if c.ui.key else ''}  ({step.name} -> {out})", flush=True)
     try:
         while True:
             time.sleep(3600)
