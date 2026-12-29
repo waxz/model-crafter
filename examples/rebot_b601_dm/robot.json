@@ -1612,7 +1612,7 @@
   "point_mm": null,
   "frame": null
  },
- "build": {
+ "build": {"to_studio": true, "studio": "crafter_rebot_dm", 
   "engine": "own",
   "detail": "normal",
   "collision": "hull",

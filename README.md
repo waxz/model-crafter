@@ -154,14 +154,14 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
   inertias equal (4.929 kg), torques 27 and 7 N·m. Without them, the CAD's own joints already give Seeed's link lengths to 0.1 mm.
 - **Builder Config** (Robot or Export → Builder Config): a robot saved before for the same STEP is loaded instead of starting from
   nothing: its links and parts, joints, frames, limits, masses, reference and the builder's options. Looked for beside the STEP
-  (`<file>.robot.json`), in this repository's [configs/](configs) and in robot-studio's examples; it fits when its parts (name, volume,
+  (`<file>.robot.json`), in this repository's [examples/](examples) and in robot-studio's examples; it fits when its parts (name, volume,
   place) are in the STEP. An output folder with no robot.json takes the first by itself; a robot already begun is never replaced by
   itself (the Assembly card offers it), and is kept beside as `robot.before-….json` when a config is loaded over it.
 - **Take the reference's robot** (Check Robot → Reference; `build --reference URDF`): the robot made the vendor's, whole: its links and
   joints by its names (fixed joints, a gripper's fingers and the joint that mimics the other too), frames, limits, drives, inertias and
   colours. The STEP is laid on the reference's meshes (turned about z, shifted) and each part goes to the link whose mesh it lies on; a
   STEP drawn in another pose than the URDF's zero is refused. Create URDF then says whether the URDF is the same robot, link by link
-  and joint by joint. The shapes stay the STEP's. On the reBot (configs/rebot_b601_dm.json) against Seeed's URDF: 10 links and 9 joints,
+  and joint by joint. The shapes stay the STEP's. On the reBot (examples/rebot_b601_dm) against Seeed's URDF: 10 links and 9 joints,
   4.929 kg, limits equal, origins within 0.000001 mm, frames within 0.0003°; over 200 poses the gravity torques within 4e-6 N·m. The
   surfaces are 0.15 mm apart (median); link6's gripper connector differs by 3.5 mm (the STEP's part is not quite the mesh's).
 - **Masses and inertias, the reference's and still live** (Create URDF → Inertia): an inertial taken from the reference is exact but dead:
@@ -177,8 +177,18 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
   the builder's options) is in robot.json; the export puts a copy beside the URDF (robot/<name>.model-crafter.json) and Export to
   Studio as the project's cad.spec (cad_robot.json). `python -m model_crafter build STEP [--spec robot.json] --out DIR` makes it again
   without the page; on the reBot the URDF and the drive file came out byte for byte the same.
-- **The builder's options in the robot's file**: engine, visual detail, collision, simulator, drives, controller, colours, the
-  studio folder and the reference are kept in robot.json, so an export is made the same way again.
+- **The builders' options in the robot's file**, kept as they are changed, so that the next export, by the page or the command line, is made
+  the same way:
+
+  | Dialog | robot.json |
+  |---|---|
+  | Create URDF | `build`: engine, visual detail, collision, colours, inertia, simulator, drives, controller; `to_studio`: also write the studio project; `reference` |
+  | Export to Studio | `build.studio`, `build.workspace`: the project and its workspace |
+  | Export Asset | `asset`: name, folder (`to`), group, use, description, up, turn, origin, detail, joints, the parts it is made of |
+  | Collision Parts | `collide`: for the URDF and the asset |
+
+  `build` uses `build`, and writes the studio project it names only with `--studio`. `asset` uses `asset`; an option given there is kept.
+  In the copies that go with an export, a folder in the studio's examples or your home is written from `$STUDIO_EXAMPLES` or `~`.
 - **Check Robot** (Evaluate → Check Robot, and the workflow bar): the robot reviewed (`review.py`), each finding with its step, why,
   and a button to its fix: ✗ wrong (a simulator would be fed nonsense), ⚠ most likely wrong, ⓘ worth a look. Links: links with no
   parts, structural parts in none, screws left out (their mass). Joints: off every bore, default ±180° limits, every joint on the
@@ -285,9 +295,18 @@ asset.yaml's `sensors`, not a shape: not drawn, not weighed. A beam on a link th
 - **A machine** (a belt, a pusher, a lift, a turntable): `--joints` writes one link a link of the robot definition (`DIR/robot.json`, made in the
   page as a robot's is, or `--spec FILE`), with its joints, limits and masses. The asset.yaml then also has `surfaces` (which links carry
   parcels, how fast), `actuators` (each joint's motor and what its positions are called; one a joint is written when there is none) and
-  `accel`: yours to change, kept by the next export (robotnode/README.md "Machines from files" has the format). Export it without
+  `accel`: yours to change, kept by the next export; a new one starts with what `robot.json` says under `asset.machine` (robotnode/README.md "Machines from files" has the format). Export it without
   `--joints` again: refused, its joints would be lost. In the page: Export Asset, "a machine: with its links and their joints". world-studio's `examples/crafted_line`
   is a line of seven such machines.
+
+## Examples
+
+[examples/](examples): eight machines of a parcel line with their STEPs, and three robots (reBot B601-DM, OpenArm 2.0, ABB IRB 1200) whose
+STEPs come from their makers. Each has its links, joints and the builders' options in its robot.json.
+
+```
+./run.sh examples/machines/push_diverter.step
+```
 
 ## Install
 

@@ -65,7 +65,7 @@ import numpy as np
 from model_crafter import design as dsg
 from model_crafter import export as ex
 from model_crafter import freecad_native, solidcraft
-from model_crafter.model import Model, auto_joints, clean_build, clean_collide, clean_correction, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, given_masses, links_from_subs, materials, new_joint, part_category, part_mass_model, parts_diff
+from model_crafter.model import Model, auto_joints, clean_asset, clean_build, clean_collide, clean_correction, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, given_masses, links_from_subs, materials, new_joint, part_category, part_mass_model, parts_diff
 from model_crafter.step_parts import same_scan, write_atomic
 from model_crafter.worker import WORKER
 
@@ -1449,7 +1449,7 @@ class Crafter:
                 self._same_file(b)
                 self.model.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
                                    "tip": clean_tip(s.get("tip"), names), "part_mass": clean_part_mass(s.get("part_mass"), valid),
-                                   "collide": clean_collide(s.get("collide"), valid), "build": clean_build(s.get("build")), "reference": clean_reference(s.get("reference"))}
+                                   "collide": clean_collide(s.get("collide"), valid), "build": clean_build(s.get("build")), "asset": clean_asset(s.get("asset"), valid), "reference": clean_reference(s.get("reference"))}
                 self.model.save_spec()
             if "open_link" in b:
                 self.open_link = int(b["open_link"])
@@ -1946,6 +1946,7 @@ class Crafter:
                 raise E("parts: the parts to make it of, by their numbers")
             opts = {k: str(b[k]) for k in ("category", "kind", "description", "up", "origin", "collision", "detail") if b.get(k)}
             opts["joints"] = b.get("joints") is True
+            opts["machine"] = (self.model.spec.get("asset") or {}).get("machine")
             if opts["joints"]:
                 parts = None   # (the links' parts)
             turn = float(b.get("turn_deg") or 0)

@@ -92,11 +92,12 @@ BUILD_KEYS = {   # the URDF builder's options, kept in the robot's file (robot.j
 
 
 def clean_build(b) -> dict:
-    """{engine, detail, collision, runner, actuator, control, colors, chord, studio, workspace}: only known keys and values."""
+    """{engine, detail, collision, runner, actuator, control, colors, chord, to_studio, studio, workspace}: only known keys and values."""
     b = b if isinstance(b, dict) else {}
     out = {k: b[k] for k, ok in BUILD_KEYS.items() if b.get(k) in ok}
-    if isinstance(b.get("colors"), bool):
-        out["colors"] = b["colors"]
+    for k in ("colors", "to_studio"):   # (to_studio: Create URDF writes the studio project too)
+        if isinstance(b.get(k), bool):
+            out[k] = b[k]
     try:
         if b.get("chord") not in (None, "") and 0 < float(b["chord"]) <= 5:
             out["chord"] = float(b["chord"])
@@ -106,6 +107,36 @@ def clean_build(b) -> dict:
         out["studio"] = b["studio"].strip()[:120]
     if isinstance(b.get("workspace"), str) and b["workspace"].strip():   # (the studio workspace, when not the default)
         out["workspace"] = b["workspace"].strip()[:500]
+    return out
+
+
+def clean_asset(a, valid) -> dict:
+    """The asset builder's options (asset.export_asset), kept in the robot's file (robot.json "asset"): {name, to, category, kind, description,
+    up, turn_deg, origin, detail, joints, parts: only these, machine: {surfaces, actuators, accel}, what a new asset.yaml says of a
+    machine}: only known keys and values. What collides is the definition's "collide"."""
+    from model_crafter import asset, frames
+
+    a = a if isinstance(a, dict) else {}
+    of = {"category": asset.CATEGORIES, "kind": asset.KINDS, "up": tuple(asset.UP), "origin": ("floor", "cad"), "detail": tuple(frames.DETAIL)}
+    out = {k: a[k] for k, ok in of.items() if a.get(k) in ok}
+    for k, n in (("name", 50), ("to", 500), ("description", 300)):
+        if isinstance(a.get(k), str) and a[k].strip():
+            out[k] = a[k].strip()[:n]
+    try:
+        if np.isfinite(t := float(a.get("turn_deg") or 0)) and t:
+            out["turn_deg"] = t
+    except (TypeError, ValueError):
+        pass
+    if isinstance(a.get("joints"), bool):
+        out["joints"] = a["joints"]
+    if isinstance(a.get("parts"), list):   # (an empty list stays: "these parts", all gone since, is not "every part")
+        out["parts"] = sorted({int(i) for i in a["parts"] if str(i).isdigit() and int(i) in valid})
+    m = a.get("machine") if isinstance(a.get("machine"), dict) else {}
+    mach = {k: m[k] for k in ("surfaces", "actuators") if isinstance(m.get(k), list) and m[k] and all(isinstance(x, dict) for x in m[k])}
+    if isinstance(m.get("accel"), (int, float)) and not isinstance(m["accel"], bool) and m["accel"] > 0:
+        mach["accel"] = float(m["accel"])
+    if mach:
+        out["machine"] = mach
     return out
 
 
@@ -436,10 +467,13 @@ class Model:
                 pmass[str(j)] = {**v, "kg": float(v["kg"]) * (vol.get(j, 0) / whole if whole > 0 else 1 / len(to))} if len(to) > 1 and isinstance(v, dict) and v.get("kg") else v
         col = s.get("collide") or {}   # (what the parts collide as, carried over too)
         col = {**col, "parts": {str(j): v for k, v in (col.get("parts") or {}).items() for j in (moved.get(int(k), []) if moved is not None else [int(k)])}}
+        ass = s.get("asset") if isinstance(s.get("asset"), dict) else {}   # (the asset's own choice of parts, too)
+        if moved is not None and isinstance(ass.get("parts"), list):
+            ass = {**ass, "parts": [j for i in ass["parts"] for j in moved.get(int(i), [])]}
         if links:
             self.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
                          "part_mass": clean_part_mass(pmass, valid), "build": clean_build(s.get("build")), "reference": clean_reference(s.get("reference")),
-                         "collide": clean_collide(col, valid), "tip": clean_tip(s.get("tip"), {L["name"] for L in links})}
+                         "collide": clean_collide(col, valid), "asset": clean_asset(ass, valid), "tip": clean_tip(s.get("tip"), {L["name"] for L in links})}
             if moved is not None:
                 self.save_spec()
 
@@ -447,7 +481,8 @@ class Model:
         self.out.mkdir(parents=True, exist_ok=True)
         tmp = self.spec_file.with_suffix(".tmp")
         used = ({i for L in self.spec["links"] for i in L["parts"]} | {int(k) for k in (self.spec.get("colors") or {})}
-                | {int(k) for k in (self.spec.get("part_mass") or {})} | set(collide_of(self.spec)[1]))
+                | {int(k) for k in (self.spec.get("part_mass") or {})} | set(collide_of(self.spec)[1])
+                | set((self.spec.get("asset") or {}).get("parts") or []))
         out = {**self.spec, "source": {"file": str(self.step), "stamp": self.cache.name},   # the parts' identity: an edited file's are found again
                "refs": {str(p["id"]): {"name": p["name"], "vol_cm3": p["vol_cm3"], "bbox_mm": p["bbox_mm"]} for p in self.parts if p["id"] in used}}
         tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
@@ -487,7 +522,9 @@ class Model:
                 said.append(f"{L['name']}: its given inertia does not know its parts changed: weigh them (Create URDF → Inertia)")
         for L in self.spec["links"]:
             L["parts"] = [i for i in L["parts"] if i not in gone]
-        used = {i for L in self.spec["links"] for i in L["parts"]} | (set(collide_of(self.spec)[1]) - gone)
+        if (a := self.spec.get("asset") or {}).get("parts"):
+            a["parts"] = [i for i in a["parts"] if i not in gone]
+        used = {i for L in self.spec["links"] for i in L["parts"]} | (set(collide_of(self.spec)[1]) - gone) | set(a.get("parts") or [])
         z = self.meshes()
         refs = {}
         for q in self.parts:

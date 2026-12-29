@@ -483,6 +483,15 @@ def _step_text(step: Path, project: Path | None = None) -> str:
     return str(step)
 
 
+def _portable(path: str) -> str:
+    """A folder's path from $STUDIO_EXAMPLES or ~ when it is in there."""
+    p, ws = Path(os.path.expandvars(path)).expanduser(), studio_examples()
+    for top, name in ((ws, "$STUDIO_EXAMPLES"), (Path.home(), "~")):
+        if top and p.is_relative_to(top):
+            return f"{name}/{p.relative_to(top).as_posix()}".removesuffix("/.")
+    return path
+
+
 def _copy_spec(text: str | None, dst: Path) -> None:
     """robot.json as it goes with the robot: the STEP by its name (the parts are known by their own name, volume and place)."""
     if text is None:
@@ -490,6 +499,9 @@ def _copy_spec(text: str | None, dst: Path) -> None:
     s = json.loads(text)
     if isinstance(s.get("source"), dict) and s["source"].get("file"):
         s["source"]["file"] = Path(s["source"]["file"]).name
+    for of, k in (("build", "workspace"), ("asset", "to")):   # (folders of this machine: as another one may have them)
+        if isinstance(s.get(of), dict) and s[of].get(k):
+            s[of][k] = _portable(s[of][k])
     dst.write_text(json.dumps(s, indent=1), encoding="utf-8")
 
 

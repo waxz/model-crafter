@@ -826,13 +826,14 @@ def test_a_saved_builder_config_is_found_for_its_step_and_loaded(tmp_path, monke
     parts = [part(0, "base", 0, 1.0), part(1, "arm", 50, 2.0), part(2, "extra", 90, 3.0)]
     monkeypatch.setattr(configs, "REPO", tmp_path)
     monkeypatch.setenv("STUDIO_EXAMPLES", str(tmp_path / "none"))
-    (tmp_path / "configs").mkdir()
+    (tmp_path / "examples/arm").mkdir(parents=True)
+    (tmp_path / "examples/junk").mkdir()
     J = {"name": "elbow", "type": "revolute", "axis": [0, 1, 0], "origin_mm": [50, 0, 0], "lower": -90, "upper": 90, "effort": 5, "velocity": 2, "mimic": {"joint": "x", "multiplier": -1, "offset": 0}}
     cfg = {"name": "saved", "links": [{"name": "b", "parts": [7]}, {"name": "a", "parts": [4], "parent": "b", "joint": J}], "source": {"file": "arm.step", "stamp": "else"},
            "refs": {"7": parts[0], "4": parts[1]}, "build": {"engine": "own", "collision": "hull"}, "reference": "$X/r.urdf"}
-    f = tmp_path / "configs" / "arm.json"
+    f = tmp_path / "examples/arm/robot.json"
     f.write_text(json.dumps(cfg))
-    (tmp_path / "configs" / "junk.json").write_text("[1]")
+    (tmp_path / "examples/junk/robot.json").write_text("[1]")
     m = Model(step, tmp_path / "out")
     m.parts = parts
     found = configs.find(m.step, parts)
@@ -845,13 +846,13 @@ def test_a_saved_builder_config_is_found_for_its_step_and_loaded(tmp_path, monke
 
 
 def test_the_rebots_config_is_whole():
-    """configs/rebot_b601_dm.json: Seeed's links, joints and limits, every part's identity with it, no path of this machine."""
+    """examples/rebot_b601_dm/robot.json: Seeed's links, joints and limits, every part's identity with it, no path of this machine."""
     import math
     from pathlib import Path
 
     from model_crafter import configs
 
-    f = Path(__file__).resolve().parents[1] / "configs" / "rebot_b601_dm.json"
+    f = Path(__file__).resolve().parents[1] / "examples/rebot_b601_dm/robot.json"
     s = configs.read(f)
     by = {(L["joint"] or {}).get("name"): L for L in s["links"]}
     assert len(s["links"]) == 10 and [n for n in by if n] == ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "end_joint", "finger_left", "finger_right"]
@@ -2231,3 +2232,122 @@ def test_the_page_makes_an_asset(tmp_path, monkeypatch):
         assert not c.busy
     finally:
         c.ui.stop()
+
+
+def test_the_builders_options_are_kept_with_the_robot(tmp_path, monkeypatch):
+    """Create URDF's, Export to Studio's and Export Asset's settings are in robot.json: read back, and used again by the command line."""
+    pytest.importorskip("OCP")
+    import json
+
+    from model_crafter import __main__ as cli
+    from model_crafter import asset
+    from model_crafter import export as ex
+    from model_crafter.model import Model
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("STUDIO_EXAMPLES", str(ws))
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    machine = {"surfaces": [{"link": "arm", "velocity": [0.5, 0, 0]}]}
+    kept = {"name": "bench", "to": str(ws / "lib"), "category": "device", "description": "a bench", "up": "y", "turn_deg": 90.0, "origin": "cad", "detail": "fine",
+            "joints": False, "parts": [1], "machine": machine}
+    try:
+        settled()
+        spec = json.loads(ask("/api/state")[2])["spec"]
+        spec["build"] = {"engine": "own", "to_studio": True, "studio": "arm_made", "workspace": str(ws), "nonsense": 1}
+        spec["asset"] = {**kept, "nonsense": 1, "kind": "a spaceship", "parts": [1, 99]}
+        got = json.loads(ask("/api/spec", {"spec": spec})[2])["spec"]
+        assert got["asset"] == kept and got["build"] == {"engine": "own", "to_studio": True, "studio": "arm_made", "workspace": str(ws)}
+        assert json.loads(c.model.spec_file.read_text())["asset"] == kept
+        step = c.model.step
+    finally:
+        c.ui.stop()
+    m = Model(step, tmp_path / "out")
+    m.load(log=lambda s: None)
+    assert m.spec["asset"] == kept and m.spec["build"]["studio"] == "arm_made"
+    # as it goes to others: no folder of this machine
+    ex._copy_spec(m.spec_file.read_text(), tmp_path / "copy.json")
+    copy = json.loads((tmp_path / "copy.json").read_text())
+    assert copy["asset"]["to"] == "$STUDIO_EXAMPLES/lib" and copy["build"]["workspace"] == "$STUDIO_EXAMPLES"
+    # without the page: what is kept is used, what is given is used and kept
+    made, was = [], asset.export_asset
+    monkeypatch.setattr(asset, "export_asset", lambda model, name, to, **o: made.append((name, to, {k: v for k, v in o.items() if k != "log"})) or was(model, name, to, **o))
+    (tmp_path / "copy.json").rename(step.with_suffix(".robot.json"))   # (beside the STEP: found by itself in a new folder)
+    assert cli.main(["asset", str(step), "--out", str(tmp_path / "new"), "--turn", "0", "--description", "mine"]) == 0
+    name, to, o = made[0]
+    assert (name, to) == ("bench", "$STUDIO_EXAMPLES/lib") and o == {k: v for k, v in {**kept, "description": "mine"}.items() if k not in ("name", "to", "turn_deg")}
+    assert (ws / "lib/bench/bench.urdf").is_file()
+    s = json.loads((tmp_path / "new/robot.json").read_text())["asset"]
+    assert s["description"] == "mine" and "turn_deg" not in s and s["parts"] == [1]
+    assert cli.main(["asset", str(step), "--out", str(tmp_path / "new"), "--all-parts", "--to", ""]) == 0
+    assert "parts" not in made[1][2] and (tmp_path / "new/assets/bench").is_dir()
+
+
+def test_build_writes_the_kept_studio_project_only_when_asked(tmp_path, monkeypatch, capsys):
+    import json
+
+    from model_crafter import __main__ as cli
+    from model_crafter import export as ex
+    from model_crafter import model
+
+    out, seen = tmp_path / "out", []
+    out.mkdir()
+    (tmp_path / "a.step").write_text("x")
+    spec = {"name": "arm", "links": [{"name": "b", "parts": []}], "build": {"studio": "kept", "to_studio": True, "engine": "own"}}
+    (out / "robot.json").write_text(json.dumps(spec))
+    monkeypatch.setattr(model.Model, "load", lambda self, log=print: self.load_spec())
+    monkeypatch.setattr(model.Model, "exact_mass", lambda self, log=print: None)
+
+    def export(m, *a, studio=None, workspace=None, **k):
+        seen.append((studio, workspace))
+        return {"validation": {"ok": True}, "urdf": "u", "mass_kg": 1, **({"studio": {"path": studio}} if studio else {})}
+
+    monkeypatch.setattr(ex, "export", export)
+    go = lambda *a: cli.main(["build", str(tmp_path / "a.step"), "--out", str(out), *a])   # noqa: E731
+    go()
+    assert seen[-1][0] is None and "kept, is written with --studio" in capsys.readouterr().out
+    go("--studio")
+    assert seen[-1] == ("kept", None)
+    go("--studio", "other", "--workspace", str(tmp_path))
+    go("--studio")   # (what was given is kept)
+    assert seen[-1] == ("other", str(tmp_path)) == seen[-2]
+    with pytest.raises(SystemExit):
+        go("--workspace", str(tmp_path))
+
+
+def test_a_machines_asset_yaml_starts_with_what_the_robots_file_says(tmp_path):
+    from pathlib import Path
+
+    import yaml
+
+    from model_crafter import asset
+
+    m = _asset_model(tmp_path)
+    m.out.mkdir()
+    m.exact_mass = lambda log=print: {}
+    m.spec["links"] = [{"name": "base", "parts": [0], "parent": None}, {"name": "tray", "parts": [1, 2], "parent": "base", "joint": {
+        "name": "lift", "type": "prismatic", "axis": [0, 0, 1], "origin_mm": [0, 0, 0], "lower": 0, "upper": 100, "effort": 10, "velocity": 1}}]
+    mach = {"surfaces": [{"link": "tray", "velocity": [1, 0, 0]}], "actuators": [{"name": "up", "joint": "lift", "positions": {"high": 0.1}}], "accel": 2.0}
+    r = asset.export_asset(m, "a", joints=True, machine=mach, log=lambda s: None)
+    f = Path(r["path"]) / "asset.yaml"
+    y = yaml.safe_load(f.read_text())
+    assert {k: y[k] for k in mach} == mach
+    y["accel"] = 5.0   # (written by hand: stays)
+    f.write_text(yaml.safe_dump(y))
+    asset.export_asset(m, "a", joints=True, machine=mach, log=lambda s: None)
+    assert yaml.safe_load(f.read_text())["accel"] == 5.0
+
+
+def test_the_example_machines_open_with_their_settings():
+    """examples/machines: each STEP's robot.json has its parts' identity, its asset builder's settings, and no path of this machine."""
+    import json
+    from pathlib import Path
+
+    steps = sorted((Path(__file__).resolve().parents[1] / "examples/machines").glob("*.step"))
+    assert len(steps) == 8
+    for f in steps:
+        s = json.loads(f.with_suffix(".robot.json").read_text(encoding="utf-8"))
+        assert s["asset"]["name"] == f.stem and s["asset"]["joints"] and s["asset"]["description"] and "to" not in s["asset"] and s["source"]["file"] == f.name
+        assert {str(i) for L in s["links"] for i in L["parts"]} == set(s["refs"])
+        moving = {L["joint"]["name"] for L in s["links"] if L["joint"] and L["joint"]["type"] != "fixed"}
+        assert moving == {j for a in s["asset"].get("machine", {}).get("actuators", []) for j in a.get("joints", [a.get("joint")])}

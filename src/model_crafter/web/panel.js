@@ -1200,7 +1200,7 @@ async function refTake() {
   } finally { S.taking = false; if (S.dlg) renderDialog(); }
 }
 function newRobot(spec) {   // (another robot in the open one's place)
-  S.spec = spec; S.openLink = 0; S.refCmp = null; S.job = null; S.studioFolder = null;
+  S.spec = spec; S.openLink = 0; S.refCmp = null; S.job = null; S.urdfOpts = null; S.studioFolder = null; S.toStudio = null; S.asset = null;
   arrowsSync(); renderRobotNav(); renderTree(); status(); reviewNow(); renderFlow();
 }
 // ---- the builder config: a robot made before for this STEP (robot.json), found or by its path
@@ -1288,6 +1288,7 @@ function compareTable(c) {
 }
 function urdfBody() {
   const j = S.job, o = buildOpts();
+  if (S.toStudio == null) S.toStudio = !!o.to_studio;   // (kept with the options; here too for a server that does not know it)
   const sel = (key, opts) => h("select", { onchange: (e) => { o[key] = e.target.value; } }, ...opts.map(([v, t]) => h("option", { value: v, selected: o[key] === v }, t)));
   const res = [];
   if (j && j.state === "running") res.push(h("div", { class: "vw-hint" }, `${fmt(j.elapsed || 0, 0)} s · ${j.log || "working…"}`));
@@ -1310,10 +1311,11 @@ function urdfBody() {
   return [
     row(h("button", { class: "vw-btn primary", id: "createurdf", disabled: (j && j.state === "running") || (S.toStudio && !studioCheck().ok), onclick: async () => {
       if (!(await dkSync())) return;   // (what was changed in the editor's view first)
+      if (S.toStudio) o.studio = S.studioFolder; else o.engine = o.engine;   // (what it is made with is kept, the defaults as well)
       S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
       try { await api("/api/export", { ...o, studio: S.toStudio ? S.studioFolder : null, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
     } }, S.toStudio ? "Create, validate and write the project" : "Create and validate")),
-    row(h("label", { class: "vw-switch", title: "the URDF, its config and the STEP as a project robot-studio opens" }, h("input", { type: "checkbox", id: "tostudio", checked: !!S.toStudio, onchange: (e) => { S.toStudio = e.target.checked; renderDialog(); } }), " also write it as a studio project")),
+    row(h("label", { class: "vw-switch", title: "the URDF, its config and the STEP as a project robot-studio opens" }, h("input", { type: "checkbox", id: "tostudio", checked: !!S.toStudio, onchange: (e) => { S.toStudio = o.to_studio = e.target.checked; renderDialog(); } }), " also write it as a studio project")),
     S.toStudio ? studioWhere() : null,
     h("div", { class: "vw-hint" }, `${ENGINE_NAME[o.engine] || o.engine} · ${o.detail} visuals · ${o.runner === "none" ? "no simulator" : o.runner}${S.spec.reference ? " · against the reference" : ""} · kept in robot.json`),
     row(h("button", { class: "vw-btn small", onclick: () => openDialog("config") }, "Builder config…"),
@@ -1414,6 +1416,7 @@ function studioBody() {
   return [
     row(h("button", { class: "vw-btn primary", disabled: !chk.ok || (j && j.state === "running"), onclick: async () => {
       if (!(await dkSync())) return;   // (what was changed in the editor's view first)
+      o.studio = S.studioFolder;   // (kept, with the options)
       S.job = { state: "running", elapsed: 0, log: "starting…" }; S.exportSig = specSig(); renderDialog(); renderFlow();
       try { await api("/api/export", { ...o, studio: S.studioFolder, reference: S.spec.reference || null }); } catch (e) { S.job = null; renderDialog(); }
     } }, "Create the URDF and write the project")),
@@ -1488,19 +1491,37 @@ function assetAsk() {   // (asked once a place: whether it may be written, the l
   a.asked = key;
   vw.api(`/api/asset?name=${encodeURIComponent(a.name)}&to=${encodeURIComponent(a.to)}`).then((r) => { if (S.asset !== a && S.asset.asked !== key) return; S.asset.at = r; if (S.dlg && S.dlg.kind === "asset") renderDialog(); }).catch((e) => cue(e.message || String(e)));
 }
+// its options: kept in the robot's file (robot.json "asset"), as the URDF builder's are
+const ASSET_KEYS = ["name", "to", "up", "turn_deg", "origin", "detail", "category", "kind", "description", "joints", "parts"];
+function assetOpts() {
+  const kept = (S.spec && S.spec.asset) || {}, key = JSON.stringify(kept), was = S.asset || {};
+  if (was.name != null && (S.assetKey === key || !Object.keys(kept).length)) return S.asset;   // (an older server keeps none: they stay in the page)
+  S.assetKey = key; if (was.name == null) S.typeTo = false;   // ("another folder…" chosen, its path not typed yet: stays)
+  return S.asset = { name: $("file").textContent.replace(/\.(step|stp)$/i, "").replace(/[^\w-]+/g, "_").slice(0, 50), to: "", up: "z", turn_deg: 0, origin: "floor", detail: "normal", category: "equipment", kind: "equipment",
+    description: "", joints: false, parts: null, ...kept, job: was.job, at: was.at, asked: null };
+}
+function assetSet(o, now) {   // (changed: kept, with what else the file says of the asset)
+  Object.assign(S.asset, o);
+  const a = Object.fromEntries(ASSET_KEYS.map((k) => [k, S.asset[k]]).filter(([, v]) => v != null && v !== ""));
+  S.spec.asset = { ...((S.spec.asset || {}).machine ? { machine: S.spec.asset.machine } : {}), ...a };
+  S.assetKey = JSON.stringify(S.spec.asset);
+  const saved = saveSpec(now); if (S.dlg) renderDialog();
+  return saved;
+}
 function assetBody() {
-  if (!S.asset || S.asset.name == null) S.asset = { ...(S.asset || {}), name: $("file").textContent.replace(/\.(step|stp)$/i, "").replace(/[^\w-]+/g, "_").slice(0, 50), to: "", up: "z", turn_deg: 0, origin: "floor", collision: "fit", detail: "normal", category: "equipment", kind: "equipment", description: "", some: false };
+  assetOpts();
   assetAsk();
   const a = S.asset, at = a.at || {}, j = a.job, r = j && j.state === "done" ? j.result : null, busy = j && j.state === "running", libs = at.libraries || [];
-  const pick = (k, of, t) => h("select", { id: `as-${k}`, title: t, style: "flex: 1; min-width: 0", onchange: (e) => { S.asset[k] = e.target.value; renderDialog(); } }, ...of.map(([v, l]) => h("option", { value: v, selected: a[k] === v }, l)));
-  const line = (l, ...c) => row(h("label", { class: "k" }, l), ...c), known = a.to === "" || libs.includes(a.to);
+  const pick = (k, of, t) => h("select", { id: `as-${k}`, title: t, style: "flex: 1; min-width: 0", onchange: (e) => assetSet({ [k]: e.target.value }) }, ...of.map(([v, l]) => h("option", { value: v, selected: a[k] === v }, l)));
+  const line = (l, ...c) => row(h("label", { class: "k" }, l), ...c), known = !S.typeTo && (a.to === "" || libs.includes(a.to)), some = Array.isArray(a.parts) && !a.joints;
   return [
-    row(h("button", { class: "vw-btn primary", id: "as-make", disabled: busy || !at.ok || (a.some && !S.sel.length), onclick: async () => {
+    row(h("button", { class: "vw-btn primary", id: "as-make", disabled: busy || !at.ok || (some && !a.parts.length), onclick: async () => {
       if (!(await dkSync())) return;   // (what was changed in the editor's view first)
       const collision = (S.spec.collide || {}).rest || "fit", joints = !!S.asset.joints && S.spec.links.length > 1;
-      const { name, to, up, origin, detail, category, kind, description } = S.asset;
+      const { name, to, up, origin, detail, category, kind, description, parts } = S.asset;
+      await assetSet({}, true);   // (what it is made with is kept, the defaults as well)
       S.asset.job = { state: "running", log: "starting…" }; renderDialog();
-      try { await api("/api/asset", { name, to, up, origin, collision, detail, category, kind, description, turn_deg: +S.asset.turn_deg || 0, joints, parts: S.asset.some && !joints ? S.sel : null }); }
+      try { await api("/api/asset", { name, to, up, origin, collision, detail, category, kind, description, turn_deg: +S.asset.turn_deg || 0, joints, parts: joints ? null : parts }); }
       catch (e) { S.asset.job = { state: "failed", error: e.message || String(e) }; renderDialog(); }
     } }, "Create the asset")),
     busy ? h("div", { class: "dl-picking" }, `${j.elapsed ? `${fmt(j.elapsed, 0)} s · ` : ""}${j.log}`) : null,
@@ -1511,23 +1532,26 @@ function assetBody() {
       h("div", { class: "vw-hint" }, "written: ", h("code", {}, r.path)),
       h("div", { class: "vw-hint" }, r.library ? "In robot-studio: Layout, or Design → Assets (load the page again if it is open). In a project.yaml, under world.assets: " : "In a project.yaml, under world.assets: ", h("code", {}, `- ${r.use}`)),
       h("div", { class: "vw-hint" }, r.sensors ? `It has ${r.sensors} sensor${r.sensors > 1 ? "s" : ""}: ${r.beams ? "the beams drawn as parts, and any" : "those"} written by hand into asset.yaml, kept by the next export.` : "A sensor: a slim part drawn where it looks, chosen as Sensor beam in Collision Parts; or its beam written by hand into asset.yaml.")) : null,
-    grp("What it is", line("name", h("input", { type: "text", id: "as-name", value: a.name, style: "flex: 1; min-width: 0", onchange: (e) => { S.asset.name = e.target.value.trim(); renderDialog(); } })),
+    grp("What it is", line("name", h("input", { type: "text", id: "as-name", value: a.name, style: "flex: 1; min-width: 0", onchange: (e) => assetSet({ name: e.target.value.trim() }) })),
       line("use", pick("kind", [["equipment", "equipment"], ["work_table", "a table a robot can stand on"]])),
       line("group", pick("category", ["equipment", "device", "safety", "conveyor", "sensor"].map((c) => [c, c]), "where robot-studio lists it")),
-      line("about", h("input", { type: "text", id: "as-description", value: a.description, placeholder: "a few words", style: "flex: 1; min-width: 0", onchange: (e) => { S.asset.description = e.target.value; } })),
-      row(h("label", { class: "vw-switch" }, h("input", { type: "checkbox", id: "as-some", checked: a.some, onchange: (e) => { S.asset.some = e.target.checked; renderDialog(); } }), ` only the ${S.sel.length} selected part(s)`)),
-      S.spec.links.length > 1 && S.colOld === false ? row(h("label", { class: "vw-switch", title: "a belt, a pusher, a lift: its moving parts move" }, h("input", { type: "checkbox", id: "as-joints", checked: !!a.joints, onchange: (e) => { S.asset.joints = e.target.checked; renderDialog(); } }), ` a machine: with its ${S.spec.links.length} links and their joints`)) : null),
+      line("about", h("input", { type: "text", id: "as-description", value: a.description, placeholder: "a few words", style: "flex: 1; min-width: 0", onchange: (e) => assetSet({ description: e.target.value }) })),
+      a.joints ? null : row(h("label", { class: "vw-switch", style: "flex: 1" }, h("input", { type: "checkbox", id: "as-some", checked: some, onchange: (e) => assetSet({ parts: e.target.checked ? [...S.sel] : null }) }),
+        some ? (a.parts.length === 1 ? " only the part chosen" : ` only the ${a.parts.length} parts chosen`) : ` only the ${S.sel.length} selected part(s)`),
+        some ? [h("button", { class: "vw-btn small", id: "as-show", disabled: !a.parts.length, onclick: () => select(a.parts) }, "Show"), h("button", { class: "vw-btn small", id: "as-take", title: "the parts selected now, in their place", disabled: !S.sel.length, onclick: () => assetSet({ parts: [...S.sel] }) }, `Take the ${S.sel.length} selected`)] : null),
+      S.spec.links.length > 1 && S.colOld === false ? row(h("label", { class: "vw-switch", title: "a belt, a pusher, a lift: its moving parts move" }, h("input", { type: "checkbox", id: "as-joints", checked: !!a.joints, onchange: (e) => assetSet({ joints: e.target.checked }) }), ` a machine: with its ${S.spec.links.length} links and their joints`)) : null),
     grp("How it stands", line("up", pick("up", [["z", "the CAD's z"], ["y", "the CAD's y"], ["x", "the CAD's x"]])),
-      line("turned", h("input", { type: "number", id: "as-turn", step: 90, value: a.turn_deg, style: "width: 80px", onchange: (e) => { S.asset.turn_deg = +e.target.value || 0; } }), " ° about z"),
+      line("turned", h("input", { type: "number", id: "as-turn", step: 90, value: a.turn_deg, style: "width: 80px", onchange: (e) => assetSet({ turn_deg: +e.target.value || 0 }) }), " ° about z"),
       line("origin", pick("origin", [["floor", "on the floor, under its middle"], ["cad", "the file's own"]]))),
     grp("Shapes", line("collides", h("span", { style: "flex: 1; min-width: 0" }, S.colMap ? `${Object.values(S.colMap).filter((v) => v !== "none" && !isRay(v)).length} of ${S.parts.length} parts` : S.colOld ? "every part, as it fits" : "…"),
         h("button", { class: "vw-btn small", id: "as-collide", disabled: !!S.colOld, onclick: () => document.querySelector('[data-cmd="collide"]').click() }, "Choose…")),
       line("seen", pick("detail", [["coarse", "coarse (8 k faces)"], ["normal", "normal (25 k faces)"], ["fine", "fine (60 k faces)"], ["full", "full (the CAD's mesh)"]]))),
-    grp("Where", row(h("select", { id: "as-to", style: "flex: 1; min-width: 0", onchange: (e) => { S.asset.to = e.target.value === NEWF ? " " : e.target.value; renderDialog(); } },
+    grp("Where", row(h("select", { id: "as-to", style: "flex: 1; min-width: 0", onchange: (e) => { S.typeTo = e.target.value === NEWF; if (S.typeTo) renderDialog(); else assetSet({ to: e.target.value }); } },
         h("option", { value: "", selected: a.to === "" }, "this model's folder (assets/)"), ...libs.map((d) => h("option", { value: d, selected: d === a.to }, `robotnode's library: ${d}`)), h("option", { value: NEWF, selected: !known }, "another folder…"))),
-      known ? null : row(h("input", { type: "text", id: "as-path", value: a.to.trim(), placeholder: "/path/to/a project's assets", style: "flex: 1", onchange: (e) => { S.asset.to = e.target.value.trim() || " "; renderDialog(); } })),
+      known ? null : row(h("input", { type: "text", id: "as-path", value: a.to, placeholder: "/path/to/a project's assets", style: "flex: 1", onchange: (e) => { S.typeTo = false; assetSet({ to: e.target.value.trim() }); } })),
       h("div", { class: at.ok === false ? "mc-bad" : "vw-hint" }, at.ok === false ? at.why : at.path ? `${at.path}${at.exists ? " (written by model-crafter before: replaced, its sensors kept)" : " (new)"}` : "checking…"),
-      h("div", { class: "vw-hint" }, "A maker's CAD may not be yours to pass on: see its licence before it goes into a repository.")),
+      h("div", { class: "vw-hint" }, "A maker's CAD may not be yours to pass on: see its licence before it goes into a repository."),
+      S.colOld === false ? h("div", { class: "vw-hint" }, "These settings are kept with the robot (robot.json).") : null),
   ];
 }
 
@@ -1992,7 +2016,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("upfile").addEventListener("change", (e) => uploadStep(e.target.files[0]));
   vw.on("status", (d) => say(d.text, d.loaded ? "ok" : ""));
   vw.on("reloading", (d) => { S.loaded = false; say(`opening ${d.file}…`); cue(`Opening ${d.file}: reading it (a new file: some seconds, a minute or more for a big one).`); });
-  vw.on("loaded", async (d) => { S.upsay = ""; S.urdfOpts = null; S.studioFolder = null; S.asset = null; S.refCmp = null; if (d.report) S.report = { ...d.report, file: d.file }; const edited = S.robotSaid && S.robotSaid.length; await load();
+  vw.on("loaded", async (d) => { S.upsay = ""; S.urdfOpts = null; S.studioFolder = null; S.toStudio = null; S.asset = null; S.refCmp = null; if (d.report) S.report = { ...d.report, file: d.file }; const edited = S.robotSaid && S.robotSaid.length; await load();
     if (S.dlg && S.dlg.snap) S.dlg.snap = JSON.stringify(S.spec);   // (the parts are numbered anew: Cancel goes back to this)
     dkLoaded(d);
     if (d.failed) { S.awaitDiff = false; cue(d.failed); return; }

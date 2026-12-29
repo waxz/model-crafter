@@ -293,7 +293,7 @@ def from_reference(model, urdf: Path, log=print) -> tuple[dict, dict]:
     pm.update(model.spec.get("part_mass") or {})
     placed = {i for v in parts.values() for i in v}
     spec = {"name": R["name"], "origin_mm": num(to_cad(np.zeros(3)) * 1e3, 7), "links": links, "colors": colors, "part_mass": pm, "collide": model.spec.get("collide") or {},
-            "tip": {"link": tip, "point_mm": None, "frame": None}, "build": dict(model.spec.get("build") or {}), "reference": model.spec.get("reference")}
+            "tip": {"link": tip, "point_mm": None, "frame": None}, "build": dict(model.spec.get("build") or {}), "asset": dict(model.spec.get("asset") or {}), "reference": model.spec.get("reference")}
     rep = {"yaw_deg": T["yaw_deg"], "fit_mm": round(T["mm"], 3), "tip": tip, "no_mesh": left, "left_out": [p["name"] for p in model.parts if p["id"] not in placed],
            "links": [{"link": n, "parts": len(parts[n]), "apart_mm": round(float(np.mean(how[n])), 2)} for n in parts]}
     log(f"{len(links)} links, {sum(len(v) for v in parts.values())} of {len(model.parts)} parts, {T['mm']:.2f} mm apart (median)")

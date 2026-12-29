@@ -293,7 +293,7 @@
    ]
   }
  },
- "build": {
+ "build": {"to_studio": true, "studio": "crafter_irb1200", 
   "engine": "own",
   "detail": "normal",
   "collision": "hull",

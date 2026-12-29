@@ -16,6 +16,7 @@ a sensor looks is its beam: not a shape, but a line in the asset.yaml's sensors 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
@@ -317,7 +318,7 @@ def place(model, name: str, to: str | None = None) -> dict:
     from model_crafter.export import ROBOT_MARK
 
     n = re.sub(r"[^\w-]", "_", (name or "").strip()).strip("_")[:50]
-    base = Path((to or "").strip()).expanduser() if (to or "").strip() else model.out / "assets"
+    base = Path(os.path.expandvars((to or "").strip())).expanduser() if (to or "").strip() else model.out / "assets"
     if not n:
         return {"ok": False, "why": "a name for the asset"}
     if not base.is_absolute() or not base.parent.is_dir() or (base.exists() and not base.is_dir()):
@@ -458,11 +459,12 @@ def _joints(robot, model, order: list[dict], at: dict, R: np.ndarray, shift: np.
 
 def export_asset(model, name: str, to: str | None = None, *, parts: list[int] | None = None, category: str = "equipment", kind: str = "equipment",
                  description: str = "", up: str = "z", turn_deg: float = 0.0, origin: str = "floor", collision: str | None = None,
-                 detail: str = "normal", joints: bool = False, log=print) -> dict:
+                 detail: str = "normal", joints: bool = False, machine: dict | None = None, log=print) -> dict:
     """The open STEP (or `parts` of it) as an asset. up: the CAD's axis that is up; turn_deg: then turned about z; origin: floor (the
     middle of its outline, its lowest point at 0) or cad (the file's own origin). joints: a machine, with the links and joints of the
     model's robot definition; the parts in none of its links are left out. collision: what the parts without a choice of their own
-    (the definition's "collide") collide as: fit, convex, none; None: as the definition says."""
+    (the definition's "collide") collide as: fit, convex, none; None: as the definition says. machine: {surfaces, actuators, accel} of a
+    new asset.yaml; what is written in one there already stays."""
     import trimesh
     import yaml
 
@@ -489,6 +491,8 @@ def export_asset(model, name: str, to: str | None = None, *, parts: list[int] | 
             raise ValueError(f"{dst / 'asset.yaml'} cannot be read: mend it first, its sensors would be lost ({str(e).splitlines()[0]})") from None
     if not joints and (had := [k for k in ("surfaces", "actuators") if kept.get(k)]):
         raise ValueError(f"{name} is a machine (its asset.yaml has {' and '.join(had)}): export it with its joints (model-crafter asset --joints), or under another name")
+    if joints:
+        kept = {**(machine or {}), **{k: v for k, v in kept.items() if v}}
     order = ub.check(model.spec) if joints else []
     if joints:
         if parts is not None:
@@ -689,8 +693,22 @@ def choose(model, asked: list[tuple[str, str]], rest: str | None = None) -> None
     model.spec["collide"] = clean_collide({"rest": rest or c.get("rest"), "parts": parts}, {p["id"] for p in model.parts})
 
 
+def options(model, given: dict) -> tuple[dict, str, str | None]:
+    """(export_asset's options, the name, where to): what is given, else what the robot's file keeps (its "asset"); what is given is
+    kept there too."""
+    from model_crafter.model import clean_asset
+
+    a = clean_asset({**(model.spec.get("asset") or {}), **{k: v for k, v in given.items() if v is not None}}, {p["id"] for p in model.parts})
+    model.spec["asset"] = a
+    opts = {k: v for k, v in a.items() if k not in ("name", "to")}
+    if opts.get("joints"):   # (the links' parts)
+        opts.pop("parts", None)
+    return opts, a.get("name") or model.step.stem, a.get("to")
+
+
 def main(argv) -> int:
-    """model-crafter asset STEP --name NAME [--to LIBRARY]: the STEP as a fixed asset, without the page."""
+    """model-crafter asset STEP --out DIR [--name NAME] [--to LIBRARY]: the STEP as an asset, without the page. An option not given is
+    what the robot's file (DIR/robot.json "asset": the page's Export Asset) says; one given is kept there."""
     import argparse
 
     from model_crafter.frames import DETAIL
@@ -698,23 +716,24 @@ def main(argv) -> int:
 
     ap = argparse.ArgumentParser(prog="model-crafter asset", description=main.__doc__)
     ap.add_argument("step")
-    ap.add_argument("--name", help="the asset's name (default: the file's)")
+    ap.add_argument("--name", help="the asset's name (at first: the file's)")
     ap.add_argument("--out", required=True, help="model-crafter's own folder for this STEP (its cache is made once)")
-    ap.add_argument("--to", help="the folder of assets it goes into: robotnode's library, a project's own (default: DIR/assets)")
-    ap.add_argument("--category", choices=CATEGORIES, default="equipment")
-    ap.add_argument("--kind", choices=KINDS, default="equipment", help="work_table: robot-studio stands a robot on it")
-    ap.add_argument("--description", default="")
-    ap.add_argument("--up", choices=tuple(UP), default="z", help="the CAD's axis that is up")
-    ap.add_argument("--turn", type=float, default=0.0, help="then turned about z, degrees")
-    ap.add_argument("--origin", choices=("floor", "cad"), default="floor", help="floor: under its middle; cad: the file's own")
+    ap.add_argument("--to", help="the folder of assets it goes into: robotnode's library, a project's own (at first: DIR/assets, also \"\")")
+    ap.add_argument("--category", choices=CATEGORIES, help="at first: equipment")
+    ap.add_argument("--kind", choices=KINDS, help="at first: equipment; work_table: robot-studio stands a robot on it")
+    ap.add_argument("--description")
+    ap.add_argument("--up", choices=tuple(UP), help="the CAD's axis that is up (at first: z)")
+    ap.add_argument("--turn", type=float, help="then turned about z, degrees")
+    ap.add_argument("--origin", choices=("floor", "cad"), help="floor (at first): under its middle; cad: the file's own")
     ap.add_argument("--collision", choices=COLLISIONS, help="what the parts without a choice of their own collide as (none: only the chosen ones collide; default: "
                                                             "as DIR/robot.json says, else fit)")
     ap.add_argument("--collide", action="append", default=[], metavar="PART[=HOW]", help="these parts collide, by name (* and ? allowed); HOW: fit (default), box, "
                                                                                         "cylinder, hull, convex, none, or a sensor's ray: beam, curtain")
     ap.add_argument("--no-collide", action="append", default=[], metavar="PART", help="these parts are only seen. The choices are kept in DIR/robot.json")
-    ap.add_argument("--joints", action="store_true", help="a machine: with the links and joints of the robot definition (DIR/robot.json)")
+    ap.add_argument("--joints", action=argparse.BooleanOptionalAction, help="a machine: with the links and joints of the robot definition (DIR/robot.json)")
     ap.add_argument("--spec", help="that definition from this robot.json")
-    ap.add_argument("--detail", choices=tuple(DETAIL), default="normal", help="the faces of the shape to see")
+    ap.add_argument("--detail", choices=tuple(DETAIL), help="the faces of the shape to see (at first: normal)")
+    ap.add_argument("--all-parts", action="store_true", help="every part, when the page chose only some")
     a = ap.parse_args(argv)
     m = Model(Path(a.step).expanduser(), Path(a.out).expanduser().resolve())
     m.out.mkdir(parents=True, exist_ok=True)
@@ -726,9 +745,13 @@ def main(argv) -> int:
     try:
         if a.collide or a.no_collide or a.collision:
             choose(m, [((c.rpartition("=")[0], c.rpartition("=")[2]) if "=" in c else (c, "fit")) for c in a.collide] + [(c, "none") for c in a.no_collide], a.collision)
-            m.save_spec()
-        r = export_asset(m, a.name or m.step.stem, str(Path(a.to).expanduser().resolve()) if a.to else None, category=a.category, kind=a.kind,
-                         description=a.description, up=a.up, turn_deg=a.turn, origin=a.origin, collision=a.collision, detail=a.detail, joints=a.joints, log=print)
+        if a.all_parts:
+            (m.spec.get("asset") or {}).pop("parts", None)
+        opts, name, to = options(m, {"name": a.name, "to": a.to and (a.to if a.to.startswith("$") else str(Path(a.to).expanduser().resolve())), "category": a.category, "kind": a.kind,
+                                     "description": a.description, "up": a.up, "turn_deg": a.turn, "origin": a.origin, "detail": a.detail, "joints": a.joints})
+        m.save_spec()
+        print(f"making {name} with {json.dumps({k: v for k, v in opts.items() if k != 'machine'})}" + (f", in {to}" if to else ""), flush=True)
+        r = export_asset(m, name, to, **opts, log=print)
     except ValueError as e:
         raise SystemExit(str(e)) from None
     print(f"{r['path']} · {' x '.join(map(str, r['size_m']))} m · seen: {r['seen']['faces']} faces · collides: {r['shapes']} shapes ({', '.join(f'{n} {k}' for k, n in r['how'].items())})"

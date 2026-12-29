@@ -1,11 +1,11 @@
 """The URDF builder's saved configs: a robot.json made before for the same STEP, found and loaded instead of starting from nothing.
 
 A config is a robot's whole definition (robot.json: links and their parts, joints, frames, tip, masses, the reference URDF and the
-builder's options). It carries each part's name, volume and place ("refs"), so it fits the STEP on any machine: its parts are found
+builders' options). It carries each part's name, volume and place ("refs"), so it fits the STEP on any machine: its parts are found
 again. Looked for, in this order:
 
     beside the STEP       <file>.robot.json
-    this repository       configs/*.json
+    this repository       examples/*/robot.json
     robot-studio          $STUDIO_EXAMPLES/*/cad_robot.json, robot/*.model-crafter.json (what Export to Studio wrote)
 
 find(model) lists those whose parts are in the STEP (KEPT of them at least), the best first. Model.load takes the first when the output
@@ -26,7 +26,7 @@ def _places(step: Path) -> list[tuple[str, Path]]:
     from model_crafter.export import studio_examples
 
     out = [("beside the STEP", f) for f in (step.with_suffix(".robot.json"), step.parent / f"{step.name}.robot.json") if f.is_file()]
-    out += [("model-crafter's configs", f) for f in sorted((REPO / "configs").glob("*.json"))]
+    out += [("model-crafter's examples", f) for f in sorted((REPO / "examples").glob("*/robot.json"))]
     ws = studio_examples()
     if ws:
         out += [("robot-studio's examples", f) for f in sorted(ws.glob("*/cad_robot.json"))]
@@ -54,7 +54,7 @@ def row(path: Path, s: dict, parts: list[dict], where: str = "") -> dict:
     kept, n = fit(s, parts)
     moving = [L["joint"]["name"] for L in s["links"] if L.get("parent") and (L.get("joint") or {}).get("type", "revolute") != "fixed" and L.get("joint")]
     return {"path": str(path), "where": where, "name": s.get("name") or path.stem, "links": len(s["links"]), "joints": moving, "kept": kept, "parts": n,
-            "reference": s.get("reference"), "build": s.get("build") or {}}
+            "reference": s.get("reference"), "build": s.get("build") or {}, "asset": (s.get("asset") or {}).get("name")}
 
 
 def find(step: Path, parts: list[dict]) -> list[dict]:
@@ -63,7 +63,7 @@ def find(step: Path, parts: list[dict]) -> list[dict]:
         s = read(f)
         if s:
             r = row(f, s, parts, where)
-            if r["parts"] and r["kept"] >= KEPT * r["parts"] and r["joints"]:
+            if r["parts"] and r["kept"] >= KEPT * r["parts"] and (r["joints"] or s.get("asset")):   # (a machine's or an asset's may have no moving joint)
                 out.append(r)
     return out
 
