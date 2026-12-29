@@ -11,6 +11,7 @@ runner.kind), <out>/project.yaml. robot-studio opens it (python -m worldstudio <
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -322,13 +323,56 @@ def check_drive(runner: str, actuator: str, control: str) -> None:
                          f"{', '.join(k for k, (_, sims) in ACTUATORS.items() if runner in sims)})")
 
 
+ROBOT_MARK = ".model-crafter"   # in a robot/ folder model-crafter wrote
+
+
+def check_folder(out: Path) -> None:
+    """ValueError when <out>/robot or <out>/project.yaml is there and was not written by model-crafter: an export would replace it."""
+    robot, project = out / "robot", out / "project.yaml"
+    mine = project.is_file() and "by model-crafter" in project.read_text(encoding="utf-8", errors="replace")[:2000]
+    if robot.exists() and not (robot.is_dir() and (mine or (robot / ROBOT_MARK).is_file() or any(robot.glob("*.model-crafter.json")) or not any(robot.iterdir()))):
+        raise ValueError(f"{robot} is there already and was not written by model-crafter: it would be replaced. Move it away, or start with another output folder")
+    if project.exists() and not mine:
+        raise ValueError(f"{project} is there already and was not written by model-crafter: it would be replaced. Move it away, or start with another output folder")
+
+
+def _swap_in(src: Path, dst: Path, mark: bool = False) -> None:
+    """The folder src copied to dst in dst's place, which goes only once the copy is whole."""
+    new, old = dst.with_name(f".{dst.name}.new"), dst.with_name(f".{dst.name}.old")
+    for d in (new, old):
+        shutil.rmtree(d, ignore_errors=True)
+    shutil.copytree(src, new, ignore=shutil.ignore_patterns(ROBOT_MARK))
+    if mark:
+        (new / ROBOT_MARK).write_text("written by model-crafter: its next export replaces this folder\n", encoding="utf-8")
+    if dst.exists():
+        dst.replace(old)
+    try:
+        new.replace(dst)
+    except OSError:
+        if old.exists():
+            old.replace(dst)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def _spec_text(model) -> str | None:
+    return model.spec_file.read_text(encoding="utf-8") if model.spec_file.is_file() else None
+
+
+def frozen(model):
+    """The model with the robot as it is now: an export works from this, not from what is changed while it runs."""
+    m = copy.copy(model)
+    m.spec = copy.deepcopy(model.spec)
+    m.spec_text = _spec_text(model)
+    return m
+
+
 def install(out: Path, urdf: Path, name: str, runner: str = "none", actuator: str = "position", control: str = "position",
             tip: str | None = None, spec: dict | None = None) -> dict:
     """The URDF and the files beside it into <out>/robot/ (replacing an earlier export's), its config and <out>/project.yaml."""
+    check_folder(out)
     robot = out / "robot"
-    if robot.exists():
-        shutil.rmtree(robot)
-    shutil.copytree(urdf.parent, robot)
+    _swap_in(urdf.parent, robot, mark=True)
     target = robot / f"{name}.urdf"
     if (robot / urdf.name) != target:
         (robot / urdf.name).replace(target)
@@ -439,9 +483,11 @@ def _step_text(step: Path, project: Path | None = None) -> str:
     return str(step)
 
 
-def _copy_spec(src: Path, dst: Path) -> None:
+def _copy_spec(text: str | None, dst: Path) -> None:
     """robot.json as it goes with the robot: the STEP by its name (the parts are known by their own name, volume and place)."""
-    s = json.loads(src.read_text(encoding="utf-8"))
+    if text is None:
+        return
+    s = json.loads(text)
     if isinstance(s.get("source"), dict) and s["source"].get("file"):
         s["source"]["file"] = Path(s["source"]["file"]).name
     dst.write_text(json.dumps(s, indent=1), encoding="utf-8")
@@ -455,12 +501,11 @@ def studio_export(model, robot_dir: Path, name: str, folder: str, runner: str = 
     if not st["ok"]:
         raise ValueError(st["why"])
     d = Path(st["path"])
-    if (d / "robot").exists():
-        shutil.rmtree(d / "robot")
+    if (d / "robot").resolve() == Path(robot_dir).resolve():
+        raise ValueError(f"{d} is this robot's own folder already: choose another name")
     d.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(robot_dir, d / "robot")
-    if model.spec_file.is_file():
-        _copy_spec(model.spec_file, d / "cad_robot.json")
+    _swap_in(robot_dir, d / "robot")
+    _copy_spec(model.spec_text if hasattr(model, "spec_text") else _spec_text(model), d / "cad_robot.json")
     step = _step_text(model.step, d)
     (d / "project.yaml").write_text(f"""# {name}: made from its STEP by model-crafter. cad_robot.json (cad.spec) is everything it was made from: the links, joints,
 # masses, frames, the reference URDF and the builder's options (engine, detail, collision, simulator, drives); robot/: the URDF and its
@@ -491,8 +536,11 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
            reference: str | None = None, workspace: str | None = None) -> dict:
     from model_crafter import solidcraft
 
+    if not hasattr(model, "spec_text"):
+        model = frozen(model)
     spec = model.spec
     check_spec(spec)
+    check_folder(model.out)   # (before the work, not after it)
     check_drive(runner, actuator, control)
     from model_crafter.frames import DETAIL
 
@@ -503,6 +551,8 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
     work = model.out / "build" / eng
     log(f"building with {'SolidCraft' if eng == 'solidcraft' else 'the own engine'}")
     built = solidcraft.build(model, spec, work, chord, log) if eng == "solidcraft" else own_build(model, spec, work, collision, colors)
+    if eng == "solidcraft" and spec.get("collide"):
+        built.setdefault("warnings", []).insert(0, "SolidCraft does not know which parts were chosen to collide: every part does; the own engine does what was chosen")
     if eng == "solidcraft" and spec.get("part_mass"):
         built.setdefault("warnings", []).insert(0, f"SolidCraft takes each link's material only: the {len(spec['part_mass'])} parts' own materials, "
                                                    "fills and masses are not in this URDF (the own engine has them)")
@@ -543,8 +593,8 @@ def export(model, engine: str = "auto", runner: str = "none", chord: float = 0.1
             findings.append({"level": "warn", "step": "urdf", "title": "the reference could not be compared", "detail": f"{type(e).__name__}: {e}", "fix": None})
     inst = install(model.out, Path(built["urdf"]), _name(spec["name"]), runner, actuator, control, tip=tip, spec=spec)
     root = ET.parse(inst["urdf"]).getroot()
-    if model.spec_file.is_file():   # (everything it was made from, with the robot: python -m model_crafter build ... --spec it)
-        _copy_spec(model.spec_file, Path(inst["urdf"]).parent / f"{_name(spec['name'])}.model-crafter.json")
+    # everything it was made from, with the robot: python -m model_crafter build ... --spec it
+    _copy_spec(model.spec_text, Path(inst["urdf"]).parent / f"{_name(spec['name'])}.model-crafter.json")
     if studio:
         log("writing the studio project")
         inst["studio"] = studio_export(model, Path(inst["urdf"]).parent, _name(spec["name"]), studio, runner, workspace)

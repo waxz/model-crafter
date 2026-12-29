@@ -128,8 +128,9 @@ def _pose(sh) -> np.ndarray:
     return np.array([[t.Value(r, c) for c in range(1, 5)] for r in range(1, 4)] + [[0.0, 0.0, 0.0, 1.0]])
 
 
-def scan(path: Path, out: Path, log=print, doc_of=None) -> dict:
-    """A STEP's parts, meshes and colours into OUT. doc_of: the reader (worker.py's keeps the file in memory for the edits after)."""
+def scan(path: Path, out: Path, log=print, doc_of=None, unchecked: bool = False) -> dict:
+    """A STEP's parts, meshes and colours into OUT. doc_of: the reader (worker.py's keeps the file in memory for the edits after).
+    unchecked: what is in memory was written to PATH but not read back: marked so, and good only until same_scan has said it is the same."""
     if path.suffix.lower() not in (".step", ".stp"):
         raise RuntimeError("model-crafter reads STEP assemblies (.step, .stp)")
     t0 = time.time()
@@ -139,7 +140,7 @@ def scan(path: Path, out: Path, log=print, doc_of=None) -> dict:
 
     doc, st = (doc_of or assembly_edit._doc)(str(path))
     log(f"read {path.name} ({time.time() - t0:.0f} s)")
-    info = scan_doc(st, path, out, log)
+    info = scan_doc(st, path, out, log, unchecked)
     try:   # (the file is open: its colours now, not by reading it once more)
         write_atomic(out / "colors.json", json.dumps({"parts": step_colors.read_doc(doc, st, info["parts"])}))
     except Exception as e:  # noqa: BLE001  (read by themselves later, or the page says that they cannot be)
@@ -154,7 +155,7 @@ def scan_ocp(path: Path, out: Path, log=print) -> dict:
     return scan_doc(st, path, out, log)
 
 
-def scan_doc(st, path: Path, out: Path, log=print) -> dict:
+def scan_doc(st, path: Path, out: Path, log=print, unchecked: bool = False) -> dict:
     """An open STEP's assembly tree with the parts' names, every part tessellated (BRepMesh, threads inside): the list AND the display
     meshes in one go (gmsh's meshing of a whole assembly stalled). A part placed many times is meshed and weighed once, then placed."""
     from OCP.Bnd import Bnd_Box
@@ -179,47 +180,43 @@ def scan_doc(st, path: Path, out: Path, log=print) -> dict:
         BRepMesh_IncrementalMesh(sh, float(np.clip(diag / 250.0, 0.04, 0.5)), False, 0.5, True)
         props = GProp_GProps()
         BRepGProp.VolumeProperties_s(sh, props)
-        V, F, S, C, A = [], [], [], [], []
+        V, F, S = [], [], []
         base = fid = 0
         ex = TopExp_Explorer(sh, TopAbs_FACE)
         while ex.More():
             face = TopoDS.Face(ex.Current())
             loc = TopLoc_Location()
             tri = BRep_Tool.Triangulation_s(face, loc)
-            if tri is not None and tri.NbTriangles() > 0:
-                tr = loc.Transformation()
-                pts = np.empty((tri.NbNodes(), 3))
-                for j in range(1, tri.NbNodes() + 1):
-                    q = tri.Node(j).Transformed(tr)
-                    pts[j - 1] = (q.X(), q.Y(), q.Z())
-                idx = np.empty((tri.NbTriangles(), 3), np.int64)
-                for j in range(1, tri.NbTriangles() + 1):
-                    idx[j - 1] = tri.Triangle(j).Get()
-                idx -= 1
+            if tri is not None and (nt := tri.NbTriangles()) > 0:
+                node, triangle = tri.Node, tri.Triangle
+                pts = np.array([node(j).Coord() for j in range(1, tri.NbNodes() + 1)])
+                if not loc.IsIdentity():
+                    t = loc.Transformation()
+                    M = np.array([[t.Value(r, c) for c in range(1, 5)] for r in range(1, 4)])
+                    pts = pts @ M[:, :3].T + M[:, 3]
+                idx = np.array([triangle(j).Get() for j in range(1, nt + 1)], np.int64) - 1
                 if face.Orientation() == TopAbs_REVERSED:
                     idx = idx[:, [0, 2, 1]]
                 V.append(pts)
                 F.append(idx + base)
-                S.append(np.full(len(idx), fid, np.int32))
+                S.append(np.full(nt, fid, np.int32))
                 base += len(pts)
-                P = pts[idx]
-                cr = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
-                ar = 0.5 * np.linalg.norm(cr, axis=1)
-                C.append((P.mean(1) * ar[:, None]).sum(0) / max(float(ar.sum()), 1e-12))
-                A.append(float(ar.sum()))
-            else:
-                C.append(np.full(3, np.nan))   # (a face without a mesh: at 0 for every placement, below)
-                A.append(0.0)
             fid += 1
             ex.Next()
         if not F:
             return None
-        return {"T": _pose(sh), "v": np.vstack(V), "f": np.vstack(F).astype(np.int32), "s": np.concatenate(S), "c": np.asarray(C), "a": np.asarray(A, np.float32),
+        v, f, s = np.vstack(V), np.vstack(F), np.concatenate(S)
+        P = v[f]   # (the faces' areas and centres, all at once)
+        ar = 0.5 * np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1)
+        a, mid = np.bincount(s, ar, fid), P.mean(1) * ar[:, None]
+        c = np.stack([np.bincount(s, mid[:, k], fid) for k in range(3)], 1) / np.maximum(a, 1e-12)[:, None]
+        c[np.bincount(s, minlength=fid) == 0] = np.nan   # (a face without a mesh: at 0 for every placement, below)
+        return {"T": _pose(sh), "v": v, "f": f.astype(np.int32), "s": s, "c": c, "a": a.astype(np.float32),
                 "faces": fid, "vol": abs(props.Mass()) * 1e-3, "exact": exact_props(props)}
 
     for i, ((nm, group, sh, chain), key) in enumerate(zip(leaves, defs)):
         box = Bnd_Box()
-        BRepBndLib.Add_s(sh, box)
+        BRepBndLib.Add_s(sh, box, key in made)   # (by its mesh only once this scan has meshed it: a shape in memory may have one already, a file read has none)
         if box.IsVoid():
             continue
         lo, hi = box.CornerMin(), box.CornerMax()
@@ -246,7 +243,25 @@ def scan_doc(st, path: Path, out: Path, log=print) -> dict:
                           bbox_mm=[round(x, 1) for x in (x0, y0, z0, x1, y1, z1)], tris=int(len(g["f"])), faces=g["faces"], path=chain,
                           exact={"vol_mm3": e["vol_mm3"], "com_mm": (R @ np.asarray(e["com_mm"]) + t).tolist(), "I_mm5": (R @ np.asarray(e["I_mm5"]) @ R.T).tolist()}))
     log(f"{len(parts)} parts tessellated ({time.time() - t0:.0f} s)")
-    return _save(out, parts, arrays, str(path))
+    return _save(out, parts, arrays, str(path), **({"unchecked": True} if unchecked else {}))
+
+
+def same_scan(a: list[dict], b: list[dict]) -> str:
+    """"" when two scans have the same parts in the same order: names, places in the tree, faces, volume, centre, inertia, boxes; else what
+    differs first. Writing a STEP changes curved surfaces a little (the reBot: volumes by up to 0.014 %, centres by 0.0008 mm): the limits
+    are some times that, far under any edit's."""
+    if len(a) != len(b):
+        return f"{len(a)} parts, {len(b)} in the file"
+    for p, q in zip(a, b):
+        for k in ("name", "group", "faces"):
+            if p.get(k) != q.get(k):
+                return f"{p['name']}: its {k} is {q.get(k)!r} in the file, not {p.get(k)!r}"
+        x, y = p["exact"], q["exact"]
+        size = max(max(p["ext_mm"]), 1.0)
+        if (abs(x["vol_mm3"] - y["vol_mm3"]) > 1e-3 * max(x["vol_mm3"], y["vol_mm3"], 1e-3) or np.abs(np.subtract(x["com_mm"], y["com_mm"])).max() > 1e-4 * size + 2e-3
+                or np.abs(np.subtract(x["I_mm5"], y["I_mm5"])).max() > 1e-3 * max(np.abs(x["I_mm5"]).max(), 1e-3) or np.abs(np.subtract(p["bbox_mm"], q["bbox_mm"])).max() > 0.21):
+            return f"{p['name']}: another shape or place in the file"
+    return ""
 
 
 def scan_step(path: Path, out: Path, log=print) -> dict:
@@ -420,13 +435,13 @@ def write_atomic(f: Path, text: str) -> None:
     tmp.replace(f)
 
 
-def _save(out: Path, parts: list, arrays: dict, src: str) -> dict:
+def _save(out: Path, parts: list, arrays: dict, src: str, **more) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     tmp = out / "meshes.tmp.npz"
     np.savez(tmp, **arrays)   # (not compressed: each part is unpacked again at every use of it)
     tmp.replace(out / "meshes.npz")
     st = os.stat(src) if os.path.isfile(src) else None
-    info = dict(source=src, parts=parts, made=time.time(), stamp=[st.st_mtime_ns, st.st_size] if st else None)
+    info = dict(source=src, parts=parts, made=time.time(), stamp=[st.st_mtime_ns, st.st_size] if st else None, **more)
     write_atomic(out / "parts.json", json.dumps(info))   # (last: with it the scan is whole)
     return info
 

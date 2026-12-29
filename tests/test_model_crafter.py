@@ -1272,6 +1272,234 @@ def test_one_thing_at_a_time_and_a_bad_file_leaves_the_open_one(tmp_path, monkey
         c.ui.stop()
 
 
+def test_a_request_hidden_in_a_refused_ones_body_is_not_answered(tmp_path, monkeypatch):
+    """A page of another site can send any text as a body: it must not be taken for a request of its own, with an Origin made up."""
+    import re
+    import socket
+
+    from model_crafter import app
+
+    ui = app._webui_class()(title="t", panel=app.WEB / "panel.html", static=app.WEB, host="127.0.0.1", port=0, panel_width=540)
+    ui.get("/api/x")(lambda q: {"x": 1})
+    ui.post("/api/x")(lambda b: {"got": len(b.get("d", ""))})
+    ui.start()
+
+    def send(text):
+        s = socket.create_connection(("127.0.0.1", ui.port), timeout=5)
+        s.sendall(text.encode())
+        d = b""
+        while b := s.recv(1 << 16):
+            d += b
+        s.close()
+        return re.findall(r"HTTP/1\.1 (\d+)", d.decode()), d
+    try:
+        at = f"Host: 127.0.0.1:{ui.port}\r\n"
+        own = at + f"Origin: {ui.url}\r\n"
+        hidden = f"GET /api/x HTTP/1.1\r\n{own}\r\n"
+        evil = f"POST /api/x HTTP/1.1\r\n{at}Origin: http://evil.example\r\nContent-Type: text/plain\r\n"
+        for head in (f"Content-Length: {len(hidden)}\r\n", f"Content-Length: 0\r\nContent-Length: {len(hidden)}\r\n", "Transfer-Encoding: chunked\r\n", "Content-Length: x\r\n"):
+            codes, _ = send(evil + head + "\r\n" + hidden)
+            assert codes in (["403"], ["400"]), head
+        for path in ("/api/x", "/viser/", "/nothing"):   # (a GET with a body, an unknown address: the same)
+            codes, _ = send(f"GET {path} HTTP/1.1\r\n{own}Content-Length: {len(hidden)}\r\n\r\n{hidden}")
+            assert len(codes) == 1, path
+        body = '{"d": "%s"}' % ("y" * 200_000)   # (a right one is answered whole)
+        codes, d = send(f"POST /api/x HTTP/1.1\r\n{own}X-Webui-Token: {ui.token}\r\nContent-Length: {len(body)}\r\n\r\n{body}")
+        assert codes == ["200"] and b'{"got": 200000}' in d
+        s = socket.create_connection(("127.0.0.1", ui.port), timeout=5)   # (requests without a body go on over one connection)
+        for _ in range(2):
+            s.sendall(f"GET /api/x HTTP/1.1\r\n{own}\r\n".encode())
+            d = b""
+            while not d.endswith(b'{"x": 1}'):
+                d += s.recv(4096)
+        s.close()
+    finally:
+        ui.stop()
+
+
+def test_another_account_of_this_machine_is_refused(monkeypatch):
+    import os
+    import socket
+
+    from model_crafter import app
+
+    a = socket.create_server(("127.0.0.1", 0))
+    b = socket.create_connection(a.getsockname())
+    _c, client = a.accept()
+    port = a.getsockname()[1]
+    who = app.peer_account(client, port)
+    if who is None:
+        pytest.skip("this system does not tell")
+    assert who[0] == os.getuid() and who[1] > 0 and not app.stranger(client, port)
+    for seen, no in (((os.getuid() + 1, 5), True), ((0, 5), False), ((0, 0), os.getuid() != 0), (None, False)):
+        monkeypatch.setattr(app, "peer_account", lambda c, p, seen=seen: seen)
+        assert app.stranger(client, port) == no
+    assert not app.stranger(("192.168.1.9", 5), port)   # (another machine: the key is asked there)
+    b.close()
+
+
+def test_two_pages_do_not_write_over_each_other(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    import copy
+    import json
+    from urllib.error import HTTPError
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    told = []
+    try:
+        settled()
+        monkeypatch.setattr(c.ui, "publish", lambda ev, d: told.append((ev, d)))
+        st = json.loads(ask("/api/state")[2])
+        a, b = copy.deepcopy(st["spec"]), copy.deepcopy(st["spec"])
+        a["links"][0]["material"], b["links"][0]["name"] = "steel S355", "other"
+        r = json.loads(ask("/api/spec", {"spec": a, "rev": st["rev"], "of": st["path"]})[2])
+        assert r["rev"] != st["rev"] and ("spec", {"rev": r["rev"]}) in told
+        with pytest.raises(HTTPError) as e:   # (the other page has not seen that)
+            ask("/api/spec", {"spec": b, "rev": st["rev"], "of": st["path"]})
+        assert e.value.code == 409 and "changed elsewhere" in e.value.read().decode()
+        assert c.model.spec["links"][0]["material"] == "steel S355"
+        ask("/api/spec", {"spec": r["spec"], "rev": r["rev"], "of": st["path"]})   # (the first goes on)
+        for path, body in (("/api/edit", {"ops": [{"op": "delete", "ids": [0]}]}), ("/api/links_from_subs", {}), ("/api/export", {})):   # (part numbers of another file)
+            with pytest.raises(HTTPError) as e:
+                ask(path, {**body, "of": "/another.step"})
+            assert e.value.code == 409
+        assert not c.busy
+    finally:
+        c.ui.stop()
+
+
+def test_a_file_spoilt_from_outside_takes_no_work_back(tmp_path, monkeypatch):
+    """The edited version saved over with half a file: it stays open as it was, with the robot as it is; an edit that fails is not in Undo Edit's list."""
+    pytest.importorskip("OCP")
+    import json
+    import time
+
+    from model_crafter import app
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    try:
+        settled()
+        ask("/api/edit", {"ops": [{"op": "move", "ids": [1], "translate": [0, 0, 3]}]})
+        settled()
+        spec = json.loads(ask("/api/state")[2])["spec"]
+        spec["links"][0]["material"] = "steel S355"
+        ask("/api/spec", {"spec": spec})
+        f = c.model.step
+        f.write_bytes(f.read_bytes()[:3000])
+        t = time.time()
+        while "stays open" not in c.status:
+            assert time.time() - t < 30, c.status
+            time.sleep(0.05)
+        settled()
+        assert c.model.spec["links"][0]["material"] == "steel S355" and len(c._history()) == 1
+        assert json.loads((tmp_path / "out/robot.json").read_text())["links"][0]["material"] == "steel S355"
+        assert c._stamp == c._file_stamp(f)   # (not read again and again)
+        ask("/api/edit_undo", {})
+        settled()
+        assert not c._history()
+        real = app.WORKER.run
+
+        def spoil(job, *a):   # (the edit is made, its file cannot be read)
+            r = real(job, *a)
+            if job["do"] == "edit":
+                Path(job["out"]).write_text("nothing")
+            return r
+        monkeypatch.setattr(app.WORKER, "run", spoil)
+        ask("/api/edit", {"ops": [{"op": "move", "ids": [1], "translate": [0, 0, 3]}]})
+        settled()
+        assert "stays open" in c.status and c.model.step.name == "a.step" and c._history() == []
+    finally:
+        c.ui.stop()
+
+
+def test_undone_edits_files_go_when_asked_and_old_meshes_by_themselves(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    import json
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    try:
+        settled()
+        ask("/api/spec", {"spec": json.loads(ask("/api/state")[2])["spec"]})   # (a robot saved: kept beside each edit)
+        for _ in range(5):
+            ask("/api/edit", {"ops": [{"op": "move", "ids": [1], "translate": [0, 0, 3]}]})
+            settled()
+        steps = tmp_path / "out/steps"
+        assert sorted(Path(s).name for s in c._caches().values()) == ["a.e2.step", "a.e3.step", "a.e4.step", "a.e5.step", "a.step"]   # (e1's: made again when it is opened)
+        assert json.loads(ask("/api/leftovers")[2]) == {"mb": 0, "files": []}
+        for _ in range(2):
+            ask("/api/edit_undo", {})
+            settled()
+        assert c.model.step.name == "a.e3.step" and len(c.model.meshed) == len(c.model.parts)
+        (steps / "mine.step").write_text("x")
+        assert json.loads(ask("/api/leftovers")[2])["files"][:2] == ["a.e4.step", "a.e5.step"]
+        ask("/api/leftovers", {})
+        assert sorted(f.name for f in steps.glob("*.step")) == ["a.e1.step", "a.e2.step", "a.e3.step", "mine.step"] and (steps / "a.e1.before.robot.json").is_file()
+        ask("/api/edit_undo", {})
+        settled()
+        assert c.model.step.name == "a.e2.step"
+    finally:
+        c.ui.stop()
+
+
+def test_two_pages_sending_one_name_are_kept_apart(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    import base64
+    import json
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    try:
+        settled()
+        def send(who, k, d):
+            return json.loads(ask("/api/upload", {"name": "view-1.step", "keep": True, "index": k, "count": 2, "sender": who, "data": base64.b64encode(d).decode()})[2])
+        send("one", 0, b"1a")
+        send("two", 0, b"2a")
+        a = send("one", 1, b"1b")["path"]
+        assert Path(a).read_bytes() == b"1a1b"
+        Path(a).unlink()   # (the names have the time in seconds)
+        assert Path(send("two", 1, b"2b")["path"]).read_bytes() == b"2a2b"
+    finally:
+        c.ui.stop()
+
+
+def test_an_export_replaces_only_its_own_folder(tmp_path):
+    from types import SimpleNamespace
+
+    out, src = tmp_path / "out", tmp_path / "build"
+    (out / "robot").mkdir(parents=True)
+    src.mkdir()
+    (src / "a.urdf").write_text("1")
+    ex.check_folder(out)   # (an empty one)
+    (out / "robot/notes.txt").write_text("mine")
+    with pytest.raises(ValueError, match="not written by model-crafter"):
+        ex.check_folder(out)
+    with pytest.raises(ValueError):
+        ex.install(out, src / "a.urdf", "a")
+    assert (out / "robot/notes.txt").read_text() == "mine"
+    (out / "robot/arm.model-crafter.json").write_text("{}")   # (an export from before the mark)
+    ex.check_folder(out)
+    ex._swap_in(src, out / "robot", mark=True)
+    ex.check_folder(out)
+    assert sorted(f.name for f in (out / "robot").iterdir()) == [ex.ROBOT_MARK, "a.urdf"] and [d.name for d in out.iterdir()] == ["robot"]
+    (out / "project.yaml").write_text("mine: 1")
+    with pytest.raises(ValueError, match="project.yaml"):
+        ex.check_folder(out)
+    # a studio project that is this robot's own folder is not copied onto itself
+    ws = tmp_path / "ws"
+    (ws / "arm/robot").mkdir(parents=True)
+    (ws / "arm" / ex.STUDIO_MARK).write_text("{}")
+    with pytest.raises(ValueError, match="own folder"):
+        ex.studio_export(SimpleNamespace(step=tmp_path / "a.step", spec_file=tmp_path / "n.json"), ws / "arm/robot", "arm", "arm", workspace=str(ws))
+    assert (ws / "arm/robot").is_dir()
+    # what is changed during an export is not in it
+    f = tmp_path / "robot.json"
+    f.write_text('{"links": [1]}')
+    m = SimpleNamespace(spec={"links": [1]}, spec_file=f)
+    z = ex.frozen(m)
+    m.spec["links"].append(2)
+    f.write_text('{"links": [1, 2]}')
+    assert z.spec == {"links": [1]} and z.spec_text == '{"links": [1]}'
+
+
 def test_only_the_views_own_files_are_removed_after_an_edit(tmp_path):
     from types import SimpleNamespace
 
@@ -1379,9 +1607,9 @@ def test_the_screen_is_joined_only_from_this_page(tmp_path, monkeypatch):
     ui.mounts = {"/freecad-native/": lambda: tmp_path}
     ui.start()
 
-    def ask(origin):
+    def ask(origin, token=ui.token):
         s = socket.create_connection(("127.0.0.1", ui.port), timeout=5)
-        s.sendall(("GET /freecad-native/ws HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+        s.sendall((f"GET /freecad-native/ws?token={token} HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n%s\r\n" % (ui.port, f"Origin: {origin}\r\n" if origin else "")).encode())
         f = s.makefile("rb")
         line, head = f.readline(), {}
@@ -1390,8 +1618,8 @@ def test_the_screen_is_joined_only_from_this_page(tmp_path, monkeypatch):
             head[k] = v
         return s, f, line, head
     try:
-        for bad in ("http://evil.example", None):
-            s, _f, line, _h = ask(bad)
+        for bad in (("http://evil.example",), (None,), (ui.url, "guessed"), (ui.url, "")):   # (another site's page; none; not this page)
+            s, _f, line, _h = ask(*bad)
             assert b" 403 " in line
             s.close()
         s, f, line, head = ask(ui.url)
@@ -1483,3 +1711,523 @@ def test_freecad_on_this_machine_opens_edits_and_is_gone_after(tmp_path, monkeyp
     finally:
         N.stop()
     assert not d.exists() and not N.running
+
+
+def test_freecad_ends_with_a_server_that_is_killed(tmp_path):
+    """Not only when it is closed: a killed server runs nothing more, its FreeCAD must see by itself that it is gone."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from model_crafter import freecad_native
+
+    if freecad_native.folder() is None:
+        pytest.skip("no FreeCAD here (tools/get_freecad_native.py)")
+    code = "from model_crafter.freecad_native import NATIVE as n; import time; n.start((800, 600)); print(n.p.pid, flush=True); time.sleep(99)"
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    pid = 0
+    try:
+        pid = int(p.stdout.readline())
+        p.kill()
+        p.wait()
+        t = time.time()
+        while Path(f"/proc/{pid}").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z":
+            assert time.time() - t < 10, "FreeCAD is still there"
+            time.sleep(0.1)
+        pid = 0
+    finally:
+        p.kill()
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+
+
+# ---------------------------------------------------------------- an edit seen from memory, its file checked after
+def _slow_check(monkeypatch, spoil=None):
+    """The check of an edit's file held until go is set; spoil: what is done to it. -> go, the jobs asked of the worker."""
+    import threading
+
+    from model_crafter import app
+
+    go, jobs, real = threading.Event(), [], app.WORKER.run
+
+    def run(job, *a):
+        jobs.append(job["do"])
+        if job["do"] == "scan" and job["out"].endswith(".check"):
+            assert go.wait(30)
+            if spoil:
+                spoil(job)
+            r = real(job, *a)
+            return r
+        return real(job, *a)
+    monkeypatch.setattr(app.WORKER, "run", run)
+    return go, jobs
+
+
+def _until(f, s=30):
+    import time
+
+    t = time.time()
+    while not f():
+        assert time.time() - t < s
+        time.sleep(0.02)
+
+
+def test_an_edit_is_seen_before_its_file_is_checked_and_is_the_same(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    import json
+    import threading
+
+    from model_crafter import app
+    from model_crafter.model import Model
+
+    new = _boxes(tmp_path, "new.step", dx=12.0)
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    go, jobs = _slow_check(monkeypatch)
+    try:
+        settled()
+        for ops in ([{"op": "move", "ids": [1], "translate": [0, 0, 3]}], [{"op": "insert", "step": str(new), "translate": [0, 90, 0]}],
+                    [{"op": "replace", "id": 0, "step": str(new)}], [{"op": "delete", "ids": [1]}]):
+            go.clear()
+            was = c.model.step
+            ask("/api/edit", {"ops": ops})
+            _until(lambda: c.model.step != was and c.loaded and c.busy == app.CHECKING)
+            m = c.model
+            assert json.loads((m.cache / "parts.json").read_text())["unchecked"]
+            spec = json.loads(ask("/api/state")[2])["spec"]   # (the robot can be changed meanwhile)
+            spec["links"][0]["material"] = "steel S355"
+            ask("/api/spec", {"spec": spec})
+            done = []
+            t = threading.Thread(target=lambda: done.append(ask("/api/leftovers", {})[0]))   # (as an export or another edit: _begin)
+            t.start()
+            t.join(0.4)
+            assert t.is_alive() and not done   # (what needs the file waits)
+            go.set()
+            t.join(30)
+            settled()
+            assert c.model is m and c.model.spec["links"][0]["material"] == "steel S355", "opened again: it was not the same"
+            info = json.loads((m.cache / "parts.json").read_text())
+            fresh = Model(m.step, tmp_path / "fresh")
+            fresh.load(log=lambda s: None)
+            assert "unchecked" not in info and [p["path"] for p in info["parts"]] == [p["path"] for p in fresh.parts]
+            assert app.same_scan(info["parts"], fresh.parts) == "" and not list(m.cache.parent.glob("*.check"))
+            assert done == [200]
+        assert jobs.count("show") == 4
+    finally:
+        go.set()
+        c.ui.stop()
+
+
+def test_an_edit_whose_file_cannot_be_read_back_is_taken_back(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    import json
+    import threading
+    from urllib.error import HTTPError
+
+    from model_crafter import app
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    go, _ = _slow_check(monkeypatch, lambda job: Path(job["step"]).write_text("nothing"))
+    told = []
+    try:
+        settled()
+        spec = json.loads(ask("/api/state")[2])["spec"]
+        spec["links"][0]["material"] = "copper"
+        ask("/api/spec", {"spec": spec})
+        monkeypatch.setattr(c.ui, "publish", lambda ev, d: told.append((ev, d)))
+        ask("/api/edit", {"ops": [{"op": "move", "ids": [1], "translate": [0, 0, 3]}]})
+        _until(lambda: c.busy == app.CHECKING)
+        spec = json.loads(ask("/api/state")[2])["spec"]
+        spec["links"][0]["material"] = "steel S355"
+        ask("/api/spec", {"spec": spec})
+        said = []
+
+        def late():
+            try:
+                ask("/api/edit", {"ops": [{"op": "delete", "ids": [1]}]})
+            except HTTPError as e:
+                said.append(e.code)
+        t = threading.Thread(target=late)   # (asked of the edit that is soon gone)
+        t.start()
+        t.join(0.4)
+        assert t.is_alive()
+        go.set()
+        t.join(30)
+        assert said == [409]
+        settled()
+        assert c.model.step.name == "a.step" and c._history() == [] and c.model.spec["links"][0]["material"] == "copper"
+        assert json.loads((tmp_path / "out/steps/a.e1.unsaved.robot.json").read_text())["links"][0]["material"] == "steel S355"
+        assert "taken back" in [d for ev, d in told if ev == "loaded"][-1]["failed"] and "taken back" in c.status
+    finally:
+        go.set()
+        c.ui.stop()
+
+
+def test_an_edit_that_reads_otherwise_is_opened_from_its_file(tmp_path, monkeypatch):
+    """The file is what counts: other parts in it than those seen, or a server gone before its check."""
+    pytest.importorskip("OCP")
+    import json
+
+    from model_crafter import app
+    from model_crafter.model import Model
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    go, _ = _slow_check(monkeypatch)
+    try:
+        settled()
+        ask("/api/edit", {"ops": [{"op": "move", "ids": [1], "translate": [0, 0, 3]}]})
+        _until(lambda: c.busy == app.CHECKING)
+        m = c.model
+        half = Model(m.step, c.model.out)   # (another server, on what this one would leave behind)
+        assert json.loads((half.cache / "parts.json").read_text())["unchecked"]
+        m.parts[1]["name"] = "another"
+        go.set()
+        settled()
+        assert c.model is not m and c.model.step == m.step and len(c._history()) == 1 and "another" not in [p["name"] for p in c.model.parts]
+        info = json.loads((m.cache / "parts.json").read_text())
+        (m.cache / "parts.json").write_text(json.dumps({**info, "unchecked": True, "parts": info["parts"][:1]}))
+        half.load(log=lambda s: None)
+        assert len(half.parts) == len(info["parts"]) and "unchecked" not in half.info
+    finally:
+        go.set()
+        c.ui.stop()
+
+
+def test_same_scan_allows_what_writing_a_step_changes_and_nothing_more():
+    import copy
+
+    from model_crafter.step_parts import same_scan
+
+    a = [{"name": n, "group": "g", "faces": 6, "ext_mm": [20.0, 10.0, 5.0], "bbox_mm": [0.0, 0.0, 0.0, 20.0, 10.0, 5.0],
+          "exact": {"vol_mm3": 1000.0, "com_mm": [10.0, 5.0, 2.5], "I_mm5": [[10416.0, 0, 0], [0, 35416.0, 0], [0, 0, 41666.0]]}} for n in "ab"]
+
+    def of(f):
+        b = copy.deepcopy(a)
+        f(b)
+        return same_scan(a, b)
+    assert of(lambda b: b[1]["exact"].update(vol_mm3=1000.14, com_mm=[10.0008, 5.0, 2.5])) == ""   # (measured on the reBot)
+    for f in (lambda b: b[1]["exact"].update(vol_mm3=1002.0), lambda b: b[1]["exact"].update(com_mm=[10.01, 5.0, 2.5]), lambda b: b[1].update(faces=5),
+              lambda b: b[1]["exact"]["I_mm5"][0].__setitem__(1, 100.0), lambda b: b[1].update(bbox_mm=[0.0, 0.0, 0.0, 20.0, 10.0, 5.3]),
+              lambda b: b.reverse(), lambda b: b.pop()):
+        assert of(f)
+
+
+def test_undo_is_only_of_the_open_file_and_an_old_design_job_does_not_speak_for_it(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    from urllib.error import HTTPError
+
+    from model_crafter import app, solidcraft
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    try:
+        settled()
+        first = c.model
+        ask("/api/edit", {"ops": [{"op": "move", "ids": [1], "translate": [0, 0, 3]}]})
+        _until(lambda: c.model is not first and not c.busy)
+        c.open_step(first.step)   # (as a server started again on the first file)
+        settled()
+        robot = c.model.spec_file.read_text()
+        with pytest.raises(HTTPError) as e:
+            ask("/api/edit_undo", {})
+        assert "open that one to undo it" in e.value.read().decode() and c.model.step == first.step
+        assert len(c._history()) == 1 and c.model.spec_file.read_text() == robot
+        old = app.Model(tmp_path / "out/steps/a.e1.step", c.model.out)
+        c.design_job = {"state": "running", "log": "mine", "step": str(c.model.step)}
+        monkeypatch.setattr(solidcraft, "prepare", lambda m, say: say("the other one"))
+        c._make_design(old)
+        assert c.design_state()["log"] == "mine"
+        c._make_design(c.model)
+        assert c.design_job["state"] == "ready"
+    finally:
+        c.ui.stop()
+
+
+# ---------------------------------------------------------------- a fixed asset of robotnode's world
+def _bin(t=0.01):
+    """An open bin, 0.4 x 0.3 x 0.2 m, its walls and floor t thick (watertight, no booleans)."""
+    import trimesh
+    from shapely.geometry import box as rect
+
+    floor = trimesh.creation.extrude_polygon(rect(0, 0, .4, .3), t)
+    wall = trimesh.creation.extrude_polygon(rect(0, 0, .4, .3).difference(rect(t, t, .4 - t, .3 - t)), .2 - t)
+    wall.apply_translation([0, 0, t])
+    return floor, wall
+
+
+def test_a_part_collides_as_what_it_is():
+    trimesh = pytest.importorskip("trimesh")
+    from model_crafter.asset import _box, _rot, _rpy, cut_boxes, fit_part
+
+    R = _rot([0.3, -0.5, 1.1])
+    assert np.allclose(_rot(_rpy(R)), R)
+    for p in (np.pi / 2, -np.pi / 2):   # (straight up or down)
+        Q = _rot([0.4, p, 0.0])
+        assert np.allclose(_rot(_rpy(Q)), Q, atol=1e-7)
+
+    def turned(m, by=None):
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = (R if by is None else by), [1, 2, 3]
+        m.apply_transform(T)
+        return m
+    how, s, _ = fit_part(trimesh.creation.box([1.2, .8, .04]))
+    assert how == "box" and np.allclose(s[0]["size"], [1.2, .8, .04]) and np.allclose(s[0]["R"], np.eye(3))
+    how, s, _ = fit_part(turned(trimesh.creation.box([1.2, .8, .04])))
+    assert how == "box" and np.allclose(sorted(s[0]["size"]), [.04, .8, 1.2], atol=1e-6) and np.allclose(s[0]["pos"], [1, 2, 3], atol=1e-6)
+    how, s, _ = fit_part(turned(trimesh.creation.cylinder(.05, .6, sections=64)))
+    assert how == "cylinder" and np.allclose(s[0]["size"], [.05, .6], atol=1e-4) and abs(s[0]["R"][:, 2] @ R[:, 2]) > .99999
+    wall = _bin()[1]
+    how, s, _ = fit_part(wall)
+    assert how == "boxes" and len(s) == 4 and sum(np.prod(b["size"]) for b in s) == pytest.approx(wall.volume, rel=1e-6)
+    tube = trimesh.creation.annulus(.018, .02, 1.0)
+    assert fit_part(tube)[0] == "bar"   # (slim: closed)
+    ring = trimesh.creation.annulus(.25, .3, .2)
+    assert cut_boxes(ring, ring.volume, np.eye(3)) is None   # (round: not boxes)
+    assert _box([0, 0, 0], [1, 2, 3])["size"] == [1, 2, 3]
+
+
+def _asset_model(tmp_path):
+    """A model of a bin on a plate, far from its file's origin: made of meshes, no STEP read."""
+    from types import SimpleNamespace
+
+    import trimesh
+
+    plate = trimesh.creation.box([1.0, .6, .02])
+    plate.apply_translation([5, 5, 1])
+    floor, wall = (m.apply_translation([4.8, 4.85, 1.01]) or m for m in _bin())
+    screw = trimesh.creation.cylinder(.003, .01)
+    screw.apply_translation([5.4, 5, 1.015])
+    parts, arr = [], {}
+    for i, (n, m) in enumerate([("plate", plate), ("bin floor", floor), ("bin wall", wall), ("screw", screw)]):
+        parts.append({"id": i, "name": n, "kind": "small" if n == "screw" else "part", "exact": {"vol_mm3": float(m.volume) * 1e9}})
+        arr[f"v{i}"], arr[f"f{i}"], arr[f"s{i}"] = np.asarray(m.vertices, np.float32), np.asarray(m.faces, np.int32), np.zeros(len(m.faces), np.int32)
+    np.savez(tmp_path / "m.npz", **arr)
+    return SimpleNamespace(out=tmp_path / "out", step=Path("bench.step"), parts=parts, spec={"links": [], "colors": {"0": "#ff0000"}},
+                           meshes=lambda: np.load(tmp_path / "m.npz"), step_colors=lambda: {})
+
+
+def test_export_asset_stands_on_the_floor_and_its_bin_is_open(tmp_path):
+    pytest.importorskip("trimesh")
+    import xml.etree.ElementTree as ET
+
+    import yaml
+
+    from model_crafter import asset
+
+    m = _asset_model(tmp_path)
+    m.out.mkdir()
+    r = asset.export_asset(m, "my bench", kind="work_table", log=lambda s: None)
+    d = Path(r["path"])
+    assert d == m.out / "assets/my_bench" and r["how"] == {"box": 2, "boxes": 1} and r["shapes"] == 6 and r["small_left_out"] == 1 and not r["warnings"]
+    root = ET.parse(d / "my_bench.urdf").getroot()
+    assert len(root.findall("link")) == 1 and not root.findall("joint") and len(root.findall(".//collision")) == 6
+    assert "1 0 0 1" in [c.get("rgba") for c in root.iter("color")] and all((d / x.get("filename")).is_file() for x in root.iter("mesh"))
+    y = yaml.safe_load((d / "asset.yaml").read_text())
+    assert y["kind"] == "work_table" and np.allclose(y["extent"]["min"], [-.5, -.3, 0]) and np.allclose(y["extent"]["max"], [.5, .3, .22])
+    if r["above"]:
+        assert r["above"]["off_mm"] < .5 and r["above"]["closed_pct"] == r["above"]["open_pct"] == 0
+    # what was added by hand stays; turned: said
+    y["sensors"], y["description"] = [{"kind": "ir_sensor", "beams": [[[0, -.3, .1], [0, .3, .1]]]}], "mine"
+    (d / "asset.yaml").write_text(yaml.safe_dump(y))
+    r = asset.export_asset(m, "my bench", turn_deg=90, log=lambda s: None)
+    y = yaml.safe_load((d / "asset.yaml").read_text())
+    assert r["replaced"] and r["size_m"] == [.6, 1.0, .22] and len(y["sensors"]) == 1 and y["description"] == "mine" and "check their beams" in r["warnings"][0]
+    # a hull over the bin: seen by the check
+    one = root.find("link")
+    for c in one.findall("collision")[1:]:
+        one.remove(c)
+    b = one.find("collision")
+    b.find("origin").set("xyz", "0 0 0.11")
+    b.find("geometry/box").set("size", "1 0.6 0.22")
+    ET.ElementTree(root).write(d / "closed.urdf")
+    seen = asset.look_down(d / "closed.urdf")
+    assert seen is None or seen["closed_pct"] > 50
+    r = asset.export_asset(m, "part", parts=[0], collision="none", origin="cad", log=lambda s: None)
+    assert r["shapes"] == 0 and r["parts"] == 1 and yaml.safe_load((Path(r["path"]) / "asset.yaml").read_text())["extent"]["min"][0] == 4.5
+
+
+def test_a_machine_is_exported_with_its_joints(tmp_path):
+    """The robot definition's links and joints in the asset, turned and put on the floor with it; what its yaml says of them stays."""
+    pytest.importorskip("trimesh")
+    import xml.etree.ElementTree as ET
+
+    import yaml
+
+    from model_crafter import asset
+
+    m = _asset_model(tmp_path)
+    m.out.mkdir()
+    m.exact_mass = lambda log=print: {}
+    m.spec["links"] = [{"name": "base", "parts": [0], "parent": None, "joint": None, "mass_kg": 10},
+                       {"name": "bin", "parts": [1, 2], "parent": "base", "mass_kg": 2,
+                        "joint": {"name": "lift", "type": "prismatic", "axis": [1, 0, 0], "origin_mm": [4800, 4850, 1010], "lower": 0, "upper": 500, "effort": 90, "velocity": 0.4}}]
+    plain = asset.export_asset(m, "still", parts=[0, 1, 2], turn_deg=90, log=lambda s: None)
+    r = asset.export_asset(m, "lift", turn_deg=90, joints=True, log=lambda s: None)
+    d = Path(r["path"])
+    root = ET.parse(d / "lift.urdf").getroot()
+    j, nums = root.find("joint"), lambda s: [float(v) for v in s.split()]
+    assert (r["links"], r["joints"], r["shapes"]) == (2, 1, plain["shapes"]) and r["above"] == plain["above"] and r["size_m"] == plain["size_m"]
+    assert np.allclose(nums(j.find("axis").get("xyz")), [0, 1, 0]) and np.allclose(nums(j.find("origin").get("xyz")), [.15, -.2, .02], atol=1e-6)
+    assert {k: float(v) for k, v in j.find("limit").attrib.items()} == {"lower": 0, "upper": .5, "effort": 90, "velocity": .4}
+    i = root.findall("link")[1].find("inertial")
+    assert float(i.find("mass").get("value")) == pytest.approx(2) and np.allclose(nums(i.find("origin").get("xyz"))[:2], [-.15, .2], atol=1e-6)   # (in the link's frame, turned)
+    # each shape stands where the fixed asset has it
+    at = lambda f, o: sorted(np.round(np.array(nums(c.find("origin").get("xyz"))) + (o if ln.get("name") == "bin" else 0), 5).tolist()  # noqa: E731
+                             for ln in ET.parse(f).getroot().findall("link") for c in ln.findall("collision"))
+    assert np.allclose(at(d / "lift.urdf", np.array([.15, -.2, .02])), at(Path(plain["path"]) / "still.urdf", 0), atol=1e-5)
+    y = yaml.safe_load((d / "asset.yaml").read_text())
+    assert y["actuators"] == [{"name": "lift", "joint": "lift"}]
+    y.update(actuators=[{"name": "go", "joint": "lift", "positions": {"down": 0, "up": .5}}], surfaces=[{"link": "bin", "velocity": [.5, 0, 0]}], accel=2.0)
+    (d / "asset.yaml").write_text(yaml.safe_dump(y))
+    with pytest.raises(ValueError, match="with its joints"):
+        asset.export_asset(m, "lift", log=lambda s: None)
+    asset.export_asset(m, "lift", joints=True, log=lambda s: None)
+    z = yaml.safe_load((d / "asset.yaml").read_text())
+    assert all(z[k] == y[k] for k in ("actuators", "surfaces", "accel"))
+
+
+def test_the_parts_that_collide_are_chosen(tmp_path):
+    """Only the chosen parts collide, however small; the choice is the robot definition's, for the asset and the URDF."""
+    pytest.importorskip("trimesh")
+    import xml.etree.ElementTree as ET
+
+    from model_crafter import asset
+    from model_crafter.model import clean_collide
+
+    m = _asset_model(tmp_path)
+    m.out.mkdir()
+    names = lambda r: [c.get("name") for c in ET.parse(Path(r["path"]) / f"{r['name']}.urdf").getroot().iter("collision")]  # noqa: E731
+    asset.choose(m, [("bin*", "none"), ("SCREW", "cylinder")])
+    r = asset.export_asset(m, "a", log=lambda s: None)
+    assert names(r) == ["plate_0", "screw_0"] and r["how"] == {"box": 1, "cylinder": 1} and (r["left_out"], r["small_left_out"]) == (2, 0)
+    assert not r["warnings"]   # (the bin does not collide because it was chosen so: nothing to warn of)
+    assert len(list(ET.parse(Path(r["path"]) / "a.urdf").getroot().iter("visual"))) == 2   # (all of it still seen)
+    # only the chosen ones, and changed: the bin as one box round it
+    asset.choose(m, [("bin wall", "box"), ("screw", "none")], "none")
+    r = asset.export_asset(m, "a", log=lambda s: None)
+    assert names(r) == ["bin_wall_0"] and r["how"] == {"box": 1} and "a hollow may be closed" in r["warnings"][0]
+    assert m.spec["collide"] == {"rest": "none", "parts": {"1": "none", "2": "box", "3": "none"}}
+    assert clean_collide({"rest": "fit", "parts": {"1": "none", "9": "none", "x": "box", "2": "round"}}, {1, 2}) == {"parts": {"1": "none"}}
+    for bad in (("wheel", "fit"), ("plate", "round")):
+        with pytest.raises(ValueError, match=bad[0]):
+            asset.choose(m, [bad])
+
+
+def test_a_part_drawn_as_a_beam_is_a_sensor(tmp_path):
+    pytest.importorskip("trimesh")
+    import trimesh
+    import yaml
+
+    from model_crafter import asset
+
+    m = _asset_model(tmp_path)
+    m.out.mkdir()
+    m.exact_mass = lambda log=print: {}
+    arr = dict(np.load(tmp_path / "m.npz"))
+    rods = [("eye", trimesh.creation.cylinder(.002, segment=[[4.6, 5.3, 1.1], [4.6, 4.7, 1.1]]))]
+    rods += [(f"ray {k}", trimesh.creation.cylinder(.002, segment=[[5.2, 5.2 - .02 * k, 1.05], [5.2, 5.2 - .02 * k, 1.5]])) for k in range(16)]
+    for n, s in rods:
+        i = len(m.parts)
+        m.parts.append({"id": i, "name": n, "kind": "part", "exact": {}})
+        arr[f"v{i}"], arr[f"f{i}"] = np.asarray(s.vertices, np.float32), np.asarray(s.faces, np.int32)
+    np.savez(tmp_path / "m2.npz", **arr)
+    m.meshes = lambda: np.load(tmp_path / "m2.npz")
+    asset.choose(m, [("eye", "beam"), ("ray *", "curtain")])
+    r = asset.export_asset(m, "a", log=lambda s: None)
+    f = Path(r["path"]) / "asset.yaml"
+    y = yaml.safe_load(f.read_text())
+    eye, gate = y["sensors"]
+    assert r["size_m"] == [1.0, .6, .22] and r["beams"] == 17 and r["shapes"] == 6 and not r["warnings"]   # (no shape, not in its size)
+    assert (eye["kind"], eye["name"], gate["kind"], gate["mount"], len(gate["beams"])) == ("ir_sensor", "eye", "laser_banner", "top", 16)
+    assert np.allclose(eye["beams"], [[[-.4, -.3, .11], [-.4, .3, .11]]], atol=1e-4) and np.allclose(gate["beams"][0], [[.2, -.1, .51], [.2, -.1, .06]], atol=1e-4)
+    # one by hand stays, and so does a name given to a part's; the part no longer a beam: its sensor gone
+    eye["name"] = "entry"
+    y["sensors"] = [{"kind": "ir_sensor", "beams": [[[0, 0, 0], [0, 1, 0]]]}, eye, gate]
+    f.write_text(yaml.safe_dump(y))
+    asset.choose(m, [("ray *", "none")])
+    asset.export_asset(m, "a", log=lambda s: None)
+    y = yaml.safe_load(f.read_text())
+    assert [s.get("name") for s in y["sensors"]] == [None, "entry"]
+    # a beam written by hand and then drawn is one sensor, by its name
+    y["sensors"] = [{"kind": "ir_sensor", "name": "mine", "beams": eye["beams"]}]
+    f.write_text(yaml.safe_dump(y))
+    asset.export_asset(m, "a", log=lambda s: None)
+    assert [(s["name"], s["part"]) for s in yaml.safe_load(f.read_text())["sensors"]] == [("mine", "eye")]
+    asset.choose(m, [("plate", "beam")])
+    with pytest.raises(ValueError, match="plate: not a beam"):
+        asset.export_asset(m, "a", log=lambda s: None)
+
+
+def test_a_surface_whose_parts_do_not_collide_is_said(tmp_path):
+    pytest.importorskip("trimesh")
+    import yaml
+
+    from model_crafter import asset
+
+    m = _asset_model(tmp_path)
+    m.out.mkdir()
+    m.exact_mass = lambda log=print: {}
+    m.spec["links"] = [{"name": "base", "parts": [0], "parent": None, "joint": None}, {"name": "belt", "parts": [1, 2], "parent": "base",
+                        "joint": {"name": "j", "type": "fixed", "axis": [0, 0, 1], "origin_mm": [4800, 4850, 1010]}}]
+    d = Path(asset.export_asset(m, "b", joints=True, log=lambda s: None)["path"])
+    y = yaml.safe_load((d / "asset.yaml").read_text())
+    y["surfaces"] = [{"link": "belt", "velocity": [1, 0, 0]}]
+    (d / "asset.yaml").write_text(yaml.safe_dump(y))
+    asset.choose(m, [("bin*", "none")])
+    assert any("nothing of that link collides" in w for w in asset.export_asset(m, "b", joints=True, log=lambda s: None)["warnings"])
+
+
+def test_the_urdf_collides_with_the_chosen_parts_only(tmp_path):
+    pytest.importorskip("trimesh")
+    from model_crafter import urdf_builder as ub
+
+    m = _asset_model(tmp_path)
+    spec = {"name": "r", "links": [{"name": "base", "parts": [0, 1, 2, 3], "parent": None, "joint": None}]}
+    go = lambda c, how="parts": ub.build({**spec, "collide": c}, m.meshes(), m.parts, tmp_path / "u", {}, collision=how)["links"][0]  # noqa: E731
+    assert go({})["collision_pieces"] == 3 and go({"parts": {"0": "none", "3": "fit"}})["collision_pieces"] == 3
+    a, b = go({"rest": "none", "parts": {"3": "fit"}}), go({"rest": "none"})
+    assert (a["collision_pieces"], b["collision_pieces"]) == (1, 0) and a["mass_kg"] == b["mass_kg"] == go({})["mass_kg"]
+    assert go({"parts": {"1": "none", "2": "none", "3": "none"}}, "hull")["collision_volume_ratio"] < 1.1
+
+
+def test_an_asset_never_replaces_what_model_crafter_did_not_write(tmp_path):
+    from model_crafter import asset
+
+    m = _asset_model(tmp_path)
+    m.out.mkdir()
+    lib = tmp_path / "library"
+    (lib / "work_table").mkdir(parents=True)
+    (lib / "work_table/work_table.urdf").write_text("mine")
+    (lib / "index.yaml").write_text("assets:\n- {name: polygon_belt, urdf: null}\n")
+    for n in ("work_table", "polygon_belt"):
+        with pytest.raises(ValueError, match="another name"):
+            asset.export_asset(m, n, str(lib), log=lambda s: None)
+    assert (lib / "work_table/work_table.urdf").read_text() == "mine"
+    assert not asset.place(m, "../..", str(lib))["ok"] and asset.place(m, "../x", str(lib))["path"] == str(lib / "x")
+    for to in ("relative", str(tmp_path / "no/such")):
+        assert not asset.place(m, "a", to)["ok"]
+    with pytest.raises(ValueError, match="up: z, y, x"):
+        asset.export_asset(m, "a", up="w")
+
+
+def test_the_page_makes_an_asset(tmp_path, monkeypatch):
+    pytest.importorskip("OCP")
+    import json
+    from urllib.error import HTTPError
+
+    c, ask, settled = _page(tmp_path, monkeypatch)
+    try:
+        settled()
+        at = json.loads(ask("/api/asset?name=plate")[2])
+        assert at["ok"] and at["path"] == str(c.model.out / "assets/plate") and at["job"]["state"] == "idle"
+        ask("/api/asset", {"name": "plate", "category": "device"})
+        settled()
+        j = json.loads(ask("/api/asset?name=plate")[2])
+        assert j["job"]["state"] == "done" and j["job"]["result"]["how"] == {"box": 1} and j["exists"]
+        for bad in ({"name": ""}, {"name": "x", "parts": []}, {"name": "x", "to": "nowhere"}):
+            with pytest.raises(HTTPError) as e:
+                ask("/api/asset", bad)
+            assert e.value.code == 400
+        assert not c.busy
+    finally:
+        c.ui.stop()

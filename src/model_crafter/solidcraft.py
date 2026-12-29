@@ -86,6 +86,7 @@ def _prepare(model, log=print) -> dict:
     work = model.out / "solidcraft"
     design, meta, sha = work / "import.sc", work / "import.json", stamp(model.step)
     log("SolidCraft is reading the STEP (a few minutes the first time)")
+    meta.unlink(missing_ok=True)   # (it says whose design import.sc is: gone before that is written over, back when all of it is there)
     r = run([{"command": "file.insert_step", "params": {"path": str(model.step), "names": "product"}}], work / "import_run", log, save=design)
     ins = r[0]
     n = lambda x: len(x) if isinstance(x, list) else x   # noqa: E731
@@ -94,7 +95,7 @@ def _prepare(model, log=print) -> dict:
     bodies = [{"name": b["name"], "path": b["path"], "bbox": [*b["bbox"]["min"], *b["bbox"]["max"]], "volume_mm3": b.get("volume_mm3"),
                "material": b.get("material")} for b in r2[0]["bodies"]]
     m = {"source": str(model.step), "stamp": sha, "component": ins["component"], "occurrence": ins["occurrence"], "bodies": bodies}
-    meta.write_text(json.dumps(m), encoding="utf-8")
+    write_atomic(meta, json.dumps(m))
     return m
 
 

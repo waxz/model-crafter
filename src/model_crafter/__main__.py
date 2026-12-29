@@ -1,5 +1,6 @@
 """model-crafter FILE.step [--out DIR] [--port 8300]: a STEP assembly's parts in the browser, made into a robot (URDF).
    model-crafter build FILE.step --spec robot.json --out DIR: the URDF made again, the same way, without the page.
+   model-crafter asset FILE.step --out DIR [--name N] [--to LIBRARY]: a fixed asset of robotnode's world (asset.py).
 
 The parts are read and meshed once (DIR/cache), the robot's definition is DIR/robot.json (saved as it is edited), the export writes
 DIR/robot/ (URDF, meshes, a robotnode config) and DIR/project.yaml (robot-studio opens DIR). DIR: ./<file>_robot by default.
@@ -66,6 +67,10 @@ def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "build":
         return build(args[1:])
+    if args and args[0] == "asset":
+        from model_crafter.asset import main as asset
+
+        return asset(args[1:])
     ap = argparse.ArgumentParser(prog="model-crafter", description=__doc__.split("\n")[0])
     ap.add_argument("step", help="the STEP assembly (.step, .stp)")
     ap.add_argument("--out", help="the output folder (default: ./<file>_robot)")

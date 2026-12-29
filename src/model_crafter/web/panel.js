@@ -32,8 +32,12 @@ const PRINCIPAL = { "+x": [1, 0, 0], "-x": [-1, 0, 0], "+y": [0, 1, 0], "-y": [0
 const S = { axOpen: new Set(), axShut: new Set(), partAx: new Map(), parts: [], byId: new Map(), spec: null, mats: {}, sel: [], shown: [], mode: null, open: new Set(), q: "", kind: "all", last: null, flat: [],
   axes: [], axActive: [], axAll: false, openLink: 1, loaded: false, nav: "assembly", dlg: null, job: null, skipSmall: true };
 
-async function api(path, body) {
-  try { return await vw.api(path, body); } catch (e) { say(String(e.message || e), "bad"); cue(String(e.message || e)); throw e; }
+async function api(path, body) {   // (what is changed here is saved before anything else is asked of the server; `of`: the STEP this page shows)
+  try {
+    if (body && path !== "/api/spec" && saveT) await saveSpec(true);
+    if (body) S.flight = (S.flight || 0) + 1;
+    try { const r = await vw.api(path, body && !Array.isArray(body) ? { ...body, of: S.path } : body); if (r && r.rev && r.spec) S.rev = r.rev; return r; } finally { if (body) S.flight--; }
+  } catch (e) { say(String(e.message || e), "bad"); cue(String(e.message || e)); throw e; }
 }
 function say(t, cls) { const s = $("status"); s.textContent = t; s.className = "vw-pill " + (cls || ""); }
 function cue(t) { $("cueline").textContent = t; }
@@ -42,11 +46,11 @@ function cue(t) { $("cueline").textContent = t; }
 async function load() {
   const st = await vw.api("/api/state");
   $("file").textContent = st.file; $("file").title = st.path;
-  S.mats = st.materials; S.spec = st.spec; S.openLink = st.open_link || 1; S.solidcraft = st.solidcraft; S.scweb = st.solidcraft_web; S.fcweb = st.freecad_web; S.fcnative = !!st.freecad_native && !new URLSearchParams(location.search).has("fcweb"); S.uploads = st.uploads || 1;
+  S.mats = st.materials; S.spec = st.spec; S.rev = st.rev; S.openLink = st.open_link || 1; S.solidcraft = st.solidcraft; S.scweb = st.solidcraft_web; S.fcweb = st.freecad_web; S.fcnative = !!st.freecad_native && !new URLSearchParams(location.search).has("fcweb"); S.uploads = st.uploads || 1;
   S.tint = st.tint; S.arrows = S.arrows || "auto"; S.frames = S.frames || "all";
   say(st.status, st.loaded ? "ok" : "");
   if (!st.loaded) return;
-  S.loaded = true; S.root = null; S.axSig = null;
+  S.loaded = true; S.path = st.path; S.root = null; S.axSig = null;
   S.parts = st.parts; S.byId = new Map(S.parts.map((p) => [p.id, p]));
   number(); S.depth = sharedDepth(); viewSync(st.view);
   $("st-parts").textContent = `${S.parts.length} parts`;
@@ -150,7 +154,7 @@ const showMore = (ids) => view("add", { ids });
 const showAll = () => view("show", { ids: S.parts.filter(visible).map((p) => p.id), frame: true });
 const zoom = (ids) => (DK.on ? select(ids).then(() => cam("fit", { on: "sel" })) : view("zoom", { ids }));
 const arrowsSync = () => api("/api/view", { op: "arrows", mode: arrowsMode(), frames: S.frames || "all", open_link: S.openLink });
-function renderAll() { renderTree(); renderProps(); if (S.nav === "robot") renderRobotNav(); if (S.dlg && ["link", "measure", "joint", "edit", "adelete", "amove", "areplace"].includes(S.dlg.kind)) renderDialog(); }
+function renderAll() { renderTree(); renderProps(); if (S.nav === "robot") renderRobotNav(); if (S.dlg && ["link", "measure", "joint", "edit", "adelete", "amove", "areplace", "collide", "asset"].includes(S.dlg.kind)) renderDialog(); }
 
 // ================================================================ the Assembly navigator
 function buildTree() {
@@ -307,6 +311,7 @@ function partMenu(e, ids, title) {
     item("Isolate with their axes", () => { $("axtree").checked = true; nav("assembly"); for (const i of ids) { S.axOpen.add(i); S.axShut.delete(i); } isolate(ids); }),
     h("div", { class: "t" }, "Colour (in the URDF)"), item("Colour…", () => pickColour(partHex(ids[0]), (hx) => bindColour(ids, hx))),
     ids.some((i) => S.spec && S.spec.colors && S.spec.colors[i]) ? item("Back to the STEP's colour", () => bindColour(ids, null)) : null,
+    h("div", { class: "t" }, "Collision"), item("Collides, as it fits", () => collideSet(ids, "fit")), item("Only seen", () => collideSet(ids, "none")), item("Collision Parts…", () => openDialog("collide")),
     h("div", { class: "t" }, "Robot"), item("New link of these parts…", () => newLink(ids)),
     ...links.map((L, k) => item(`Add to ${L.name}`, () => takeInto(k, ids))), item("Take out of its link", () => dropParts(ids)));
 }
@@ -615,7 +620,7 @@ function flowSteps() {
   ];
 }
 const specSig = () => JSON.stringify(S.spec ? [S.spec.links.map((L) => [L.name, L.parent, [...L.parts].sort((a, b) => a - b), L.material, L.mass_kg || null, L.joint, L.frame || null, L.color || null, L.inertial || null, L.correction || null]),
-  S.spec.tip || null, S.spec.part_mass || {}, S.spec.colors || {}, S.spec.origin_mm || null] : null);   // (what the URDF is made of: links, joints, frames, tip, masses, colours)
+  S.spec.tip || null, S.spec.part_mass || {}, S.spec.colors || {}, S.spec.origin_mm || null, ...(S.spec.collide && Object.keys(S.spec.collide).length ? [S.spec.collide] : [])] : null);   // (what the URDF is made of: links, joints, frames, tip, masses, colours)
 function renderFlow() {
   const el = $("flow"); if (!el) return;
   const steps = flowSteps(), next = steps.find((x) => x.st !== "done" && x.st !== "opt");
@@ -629,13 +634,38 @@ function renderFlow() {
 function ribbon(t) { const b = document.querySelector(`#rbtabs [data-rb="${t}"]`); if (b) b.click(); }
 
 // ================================================================ the robot (the definition)
-let saveT = null;
-function saveSpec(now) {
-  clearTimeout(saveT);
-  const go = async () => { const r = await api("/api/spec", { spec: S.spec, open_link: S.openLink }); S.spec = r.spec; renderTree(); renderRobotNav(); status(); reviewSoon(); };
+let saveT = null, saveQ = Promise.resolve();
+function saveSpec(now) {   // (one after the other: each over the robot the one before left)
+  clearTimeout(saveT); saveT = null;
+  const go = () => { saveT = null; const r = saveQ.then(sendSpec); saveQ = r.catch(() => {}); return r; };
   if (now) return go();
-  saveT = setTimeout(go, 350);
+  saveT = setTimeout(() => go().catch(() => {}), 350);
   return Promise.resolve();
+}
+async function sendSpec() {
+  const sent = JSON.stringify(S.spec);
+  let r;
+  try { r = await api("/api/spec", { spec: S.spec, open_link: S.openLink, rev: S.rev }); } catch (e) {
+    if (/^changed elsewhere/.test(e.message || "")) { clearTimeout(saveT); saveT = null; await robotAnew(String(e.message)); }
+    throw e;
+  }
+  if (JSON.stringify(S.spec) === sent) S.spec = r.spec; else if (!saveT) saveSpec();   // (changed while it was being saved: that stays, and is saved next)
+  renderTree(); renderRobotNav(); status(); reviewSoon();
+}
+async function robotAnew(why) {   // the robot as the server has it now (another tab, an edit)
+  await load();
+  if (S.dlg && S.dlg.snap) S.dlg.snap = JSON.stringify(S.spec);
+  cue(why);
+}
+let anewT = null;
+function robotChanged(d) {   // (told at every change, this page's own too: those are known once their answers are in)
+  clearTimeout(anewT);
+  anewT = setTimeout(async () => {
+    if (!S.loaded || d.rev === S.rev) return;
+    if (S.flight || saveT) { robotChanged(d); return; }
+    const st = await vw.api("/api/state");
+    if (S.loaded && st.loaded && !S.flight && !saveT && st.rev !== S.rev) await robotAnew("The robot was changed in another tab: this is how it is now.");
+  }, 400);
 }
 const skipSmall = (ids) => (S.skipSmall ? ids.filter((i) => (S.byId.get(i) || {}).kind !== "small") : ids);
 function takeInto(k, ids) {
@@ -691,6 +721,8 @@ const DLG = {
   areplace: { title: () => "Replace Part", cue: "Select one part, choose the STEP of its new shape, then Replace: it keeps the part's place." },
   ainsert: { title: () => "Insert Part", cue: "Choose a STEP and where it goes, then Insert." },
   studio: { title: () => "Export to Studio", cue: "A name for the project in robot-studio's examples, then Create: the URDF is built, checked and written there with its config." },
+  asset: { title: () => "Export Asset", cue: "The STEP as equipment for a simulation's world: a name, which way is up, what collides, where it goes, then Create. Links and joints only for a machine that moves." },
+  collide: { title: () => "Collision Parts", cue: "Select parts, then say what they collide as: orange collides, grey is only seen, red is a sensor's beam." },
   joints: { title: () => "Joint Panel", cue: "Drag a joint's slider (or type its value): the joint moves at its speed, its parts with it; the bar is the gravity load against its effort." },
 };
 function openDialog(kind, k) {
@@ -704,6 +736,8 @@ function openDialog(kind, k) {
   S.view = "dialog";
   if (kind === "explode") $("exbar").hidden = true;
   if (kind === "mass") massCalc();
+  if (kind === "collide" || kind === "asset") { S.colMap = undefined; collideAsk(); }
+  if (kind === "collide") collideTint(true);
   if (kind === "joint" && !DK.on) axPickOn(true);   // (axes are drawn in the fast viewer: beside SolidCraft only when asked for)
   if (kind === "joints") {   // (the joints move the parts as built: an exploded view collapsed first, or a moved link would jump back)
     if (S.exploded || S.exA > 0 || S.exP > 0) { explodeTo(0, 0, false); cue("The exploded view collapsed: the joints move the robot as built."); }
@@ -714,6 +748,7 @@ function openDialog(kind, k) {
 }
 async function closeDialog(ok) {
   const d = S.dlg; if (!d) return;
+  if (d.kind === "collide") collideTint(false);
   S.dlg = null; S.view = S.nav; $("dialog").hidden = true; $("exbar").hidden = !S.exploded; layout();
   if (S.axPick) axPickOn(false);
   simLive();
@@ -733,7 +768,7 @@ function renderDialog() {
     DLG[d.kind].spec ? h("button", { class: "dl-apply", title: "Apply: keep the dialog open", onclick: applyDialog }, "Apply") : null,
     h("button", { class: "dl-cancel", title: DLG[d.kind].spec ? "Cancel: undo what this dialog changed (Esc)" : "Close (Esc)", onclick: () => closeDialog(false) }, "✕"));
   const body = { link: linkBody, joint: jointBody, explode: explodeBody, measure: measureBody, mass: massBody, urdf: urdfBody, edit: editBody, open: openBody, config: configBody,
-    adelete: adeleteBody, amove: amoveBody, areplace: areplaceBody, ainsert: ainsertBody, joints: jointsBody, studio: studioBody, review: reviewBody }[d.kind](d.k);
+    adelete: adeleteBody, amove: amoveBody, areplace: areplaceBody, ainsert: ainsertBody, joints: jointsBody, studio: studioBody, asset: assetBody, collide: collideBody, review: reviewBody }[d.kind](d.k);
   put(el, head, h("div", { class: "dl-body" }, body));
   el.querySelector(".dl-body").scrollTop = keep;
 }
@@ -1399,6 +1434,103 @@ function studioBody() {
   ];
 }
 
+// ---- which parts collide: the robot definition's "collide" ({rest, parts: {id: how}}), for the asset and the URDF alike
+const HOWS = [["fit", "As it fits", "boxes, a cylinder or convex pieces, whichever is the part"], ["box", "Box", "one box round it"], ["cylinder", "Cylinder", "one cylinder round it (a wheel, a roller)"],
+  ["hull", "Hull", "one convex hull: its hollows closed"], ["none", "Only seen", "it is drawn, and passed through"],
+  ["beam", "Sensor beam", "a slim part drawn where a photo-eye looks: not a shape, a beam that sees parcels"], ["curtain", "Light curtain", "slim parts that together are one laser banner's beams"]];
+const howName = (v) => (HOWS.find((x) => x[0] === v) || [v, v === "convex" ? "Convex pieces" : v])[1];
+const isRay = (v) => v === "beam" || v === "curtain";
+async function collideAsk() {   // (what each part does now, the rule's too; an older server does not know)
+  try { S.colMap = (await vw.api("/api/collide")).parts; S.colOld = false; } catch (e) { S.colMap = null; S.colOld = true; }
+  if (S.dlg && (S.dlg.kind === "collide" || S.dlg.kind === "asset")) renderDialog();
+}
+async function collideSet(ids, how, rest) {   // how: null: back to the rule
+  if (S.colMap === undefined) await collideAsk();
+  if (S.colOld) { cue("This server is older than the page: start model-crafter again to choose what collides."); return; }
+  const c = S.spec.collide = { ...(S.spec.collide || {}) }; c.parts = { ...(c.parts || {}) };
+  for (const i of ids) { if (how) c.parts[i] = how; else delete c.parts[i]; }
+  if (rest) c.rest = rest;
+  await saveSpec(true);
+  await collideAsk();
+  cue(rest ? "Changed: what the parts without a choice of their own do." : `${ids.length} part${ids.length > 1 ? "s" : ""}: ${how ? howName(how) : "as the others"}.`);
+}
+function collideTint(on) {   // (the view coloured by it while the panel is open, then as it was)
+  if (on && S.tint !== "collide") { S.tintWas = S.tint; S.tint = "collide"; view("tint", { mode: "collide" }); }
+  else if (!on && S.tint === "collide") tintMode(S.tintWas === true ? "links" : S.tintWas || false);
+}
+function collideBody() {
+  if (S.colOld) return [h("div", { class: "mc-bad" }, "This server is older than the page: start model-crafter again to choose what collides.")];
+  if (!S.colMap) return [h("div", { class: "vw-hint" }, "looking…")];
+  const c = S.spec.collide || {}, own = c.parts || {}, all = S.parts.map((p) => p.id), at = (i) => S.colMap[i];
+  const hit = all.filter((i) => at(i) !== "none" && !isRay(at(i))), rays = all.filter((i) => isRay(at(i))), not = all.filter((i) => at(i) === "none");
+  const same = S.sel.length && new Set(S.sel.map((i) => own[i] || "")).size === 1 ? own[S.sel[0]] || "" : null;
+  const count = (rgb, ids, t) => row(h("span", { class: "sw", style: `background:rgb(${rgb}); cursor: default` }), h("span", { style: "flex: 1" }, `${ids.length} ${t}`),
+    h("button", { class: "vw-btn small", disabled: !ids.length, onclick: () => select(ids) }, "Select"));
+  const by = new Map(); for (const i of all) if (own[i]) by.set(own[i], [...(by.get(own[i]) || []), i]);
+  return [
+    grp("Now", count("235,125,40", hit, "collide"), count("188,194,204", not, "only seen"), rays.length ? count("215,35,45", rays, "sensor beams") : null),
+    grp("The selected parts", h("div", { class: "dl-selbox" + (S.sel.length ? " live" : "") }, S.sel.length ? `${S.sel.length} selected` : "Select parts in the 3D view or the Assembly navigator"), S.sel.length ? selNames() : null,
+      h("div", { class: "vw-row", style: "flex-wrap: wrap" }, ...HOWS.map(([v, l, t]) => h("button", { class: "vw-btn small" + (same === v ? " primary" : ""), "data-how": v, title: t, disabled: !S.sel.length, onclick: () => collideSet([...S.sel], v) }, l)),
+        h("button", { class: "vw-btn small", title: "no choice of its own: what the others do", disabled: !S.sel.some((i) => own[i]), onclick: () => collideSet([...S.sel], null) }, "No choice"))),
+    grp("All other parts", row(h("select", { id: "col-rest", style: "flex: 1; min-width: 0", onchange: (e) => collideSet([], null, e.target.value) },
+        ...[["fit", "collide as they fit (not screws and tiny parts)"], ["convex", "collide in convex pieces"], ["none", "are only seen: only the chosen parts collide"]].map(([v, l]) => h("option", { value: v, selected: (c.rest || "fit") === v }, l)))),
+      h("div", { class: "vw-hint" }, "For a machine: choose the belt, the pusher's plate, the wheels and the guides a parcel can touch, then \"are only seen\" here.")),
+    by.size ? grp("Chosen", ...[...by].map(([v, ids]) => row(h("b", {}, howName(v)), h("span", { class: "vw-hint", style: "flex: 1; min-width: 0", title: ids.map((i) => label(S.byId.get(i))).join(", ") }, ids.slice(0, 6).map((i) => label(S.byId.get(i))).join(", ") + (ids.length > 6 ? ` +${ids.length - 6}` : "")),
+      h("button", { class: "vw-btn small", onclick: () => select(ids) }, "Select"), h("button", { class: "vw-btn small", title: "no choice of their own", onclick: () => collideSet(ids, null) }, "×")))) : null,
+    h("div", { class: "vw-hint" }, "Kept with the robot, for Export Asset and Create URDF. A URDF's shapes are always convex hulls: Box and Cylinder there mean only that the part collides."),
+  ];
+}
+
+// the STEP as an asset of robotnode's world (asset.py): what it is, which way is up, what collides, where it goes
+function assetAsk() {   // (asked once a place: whether it may be written, the libraries here)
+  const a = S.asset, key = `${a.name}|${a.to}`;
+  if (a.asked === key) return;
+  a.asked = key;
+  vw.api(`/api/asset?name=${encodeURIComponent(a.name)}&to=${encodeURIComponent(a.to)}`).then((r) => { if (S.asset !== a && S.asset.asked !== key) return; S.asset.at = r; if (S.dlg && S.dlg.kind === "asset") renderDialog(); }).catch((e) => cue(e.message || String(e)));
+}
+function assetBody() {
+  if (!S.asset || S.asset.name == null) S.asset = { ...(S.asset || {}), name: $("file").textContent.replace(/\.(step|stp)$/i, "").replace(/[^\w-]+/g, "_").slice(0, 50), to: "", up: "z", turn_deg: 0, origin: "floor", collision: "fit", detail: "normal", category: "equipment", kind: "equipment", description: "", some: false };
+  assetAsk();
+  const a = S.asset, at = a.at || {}, j = a.job, r = j && j.state === "done" ? j.result : null, busy = j && j.state === "running", libs = at.libraries || [];
+  const pick = (k, of, t) => h("select", { id: `as-${k}`, title: t, style: "flex: 1; min-width: 0", onchange: (e) => { S.asset[k] = e.target.value; renderDialog(); } }, ...of.map(([v, l]) => h("option", { value: v, selected: a[k] === v }, l)));
+  const line = (l, ...c) => row(h("label", { class: "k" }, l), ...c), known = a.to === "" || libs.includes(a.to);
+  return [
+    row(h("button", { class: "vw-btn primary", id: "as-make", disabled: busy || !at.ok || (a.some && !S.sel.length), onclick: async () => {
+      if (!(await dkSync())) return;   // (what was changed in the editor's view first)
+      const collision = (S.spec.collide || {}).rest || "fit", joints = !!S.asset.joints && S.spec.links.length > 1;
+      const { name, to, up, origin, detail, category, kind, description } = S.asset;
+      S.asset.job = { state: "running", log: "starting…" }; renderDialog();
+      try { await api("/api/asset", { name, to, up, origin, collision, detail, category, kind, description, turn_deg: +S.asset.turn_deg || 0, joints, parts: S.asset.some && !joints ? S.sel : null }); }
+      catch (e) { S.asset.job = { state: "failed", error: e.message || String(e) }; renderDialog(); }
+    } }, "Create the asset")),
+    busy ? h("div", { class: "dl-picking" }, `${j.elapsed ? `${fmt(j.elapsed, 0)} s · ` : ""}${j.log}`) : null,
+    j && j.state === "failed" ? h("div", { class: "mc-bad" }, `✗ ${j.error}`) : null,
+    r ? grp("Made", h("div", { class: r.warnings.length ? "mc-bad" : "mc-ok" }, r.warnings.length ? r.warnings.map((w) => h("div", {}, `⚠ ${w}`)) : r.left_out ? "✓ the chosen parts collide as they are seen" : "✓ what collides is what is seen"),
+      h("div", { class: "vw-hint" }, `${r.size_m.map((v) => fmt(v, 3)).join(" × ")} m · ${r.parts} parts · seen: ${r.seen.faces} faces · collides: ${r.shapes} shapes (${Object.entries(r.how).map(([k, n]) => `${n} ${k}`).join(", ") || "none"})${r.small_left_out ? ` · ${r.small_left_out} small parts do not collide` : ""}${r.left_out ? ` · ${r.left_out} only seen, as chosen` : ""}${r.beams ? ` · ${r.beams} sensor beams` : ""}${r.joints ? ` · ${r.links} links, ${r.joints} moving joints` : ""}`),
+      r.above ? h("div", { class: "vw-hint" }, `from above, 95 % of the points are within ${r.above.off_mm} mm`) : null,
+      h("div", { class: "vw-hint" }, "written: ", h("code", {}, r.path)),
+      h("div", { class: "vw-hint" }, r.library ? "In robot-studio: Layout, or Design → Assets (load the page again if it is open). In a project.yaml, under world.assets: " : "In a project.yaml, under world.assets: ", h("code", {}, `- ${r.use}`)),
+      h("div", { class: "vw-hint" }, r.sensors ? `It has ${r.sensors} sensor${r.sensors > 1 ? "s" : ""}: ${r.beams ? "the beams drawn as parts, and any" : "those"} written by hand into asset.yaml, kept by the next export.` : "A sensor: a slim part drawn where it looks, chosen as Sensor beam in Collision Parts; or its beam written by hand into asset.yaml.")) : null,
+    grp("What it is", line("name", h("input", { type: "text", id: "as-name", value: a.name, style: "flex: 1; min-width: 0", onchange: (e) => { S.asset.name = e.target.value.trim(); renderDialog(); } })),
+      line("use", pick("kind", [["equipment", "equipment"], ["work_table", "a table a robot can stand on"]])),
+      line("group", pick("category", ["equipment", "device", "safety", "conveyor", "sensor"].map((c) => [c, c]), "where robot-studio lists it")),
+      line("about", h("input", { type: "text", id: "as-description", value: a.description, placeholder: "a few words", style: "flex: 1; min-width: 0", onchange: (e) => { S.asset.description = e.target.value; } })),
+      row(h("label", { class: "vw-switch" }, h("input", { type: "checkbox", id: "as-some", checked: a.some, onchange: (e) => { S.asset.some = e.target.checked; renderDialog(); } }), ` only the ${S.sel.length} selected part(s)`)),
+      S.spec.links.length > 1 && S.colOld === false ? row(h("label", { class: "vw-switch", title: "a belt, a pusher, a lift: its moving parts move" }, h("input", { type: "checkbox", id: "as-joints", checked: !!a.joints, onchange: (e) => { S.asset.joints = e.target.checked; renderDialog(); } }), ` a machine: with its ${S.spec.links.length} links and their joints`)) : null),
+    grp("How it stands", line("up", pick("up", [["z", "the CAD's z"], ["y", "the CAD's y"], ["x", "the CAD's x"]])),
+      line("turned", h("input", { type: "number", id: "as-turn", step: 90, value: a.turn_deg, style: "width: 80px", onchange: (e) => { S.asset.turn_deg = +e.target.value || 0; } }), " ° about z"),
+      line("origin", pick("origin", [["floor", "on the floor, under its middle"], ["cad", "the file's own"]]))),
+    grp("Shapes", line("collides", h("span", { style: "flex: 1; min-width: 0" }, S.colMap ? `${Object.values(S.colMap).filter((v) => v !== "none" && !isRay(v)).length} of ${S.parts.length} parts` : S.colOld ? "every part, as it fits" : "…"),
+        h("button", { class: "vw-btn small", id: "as-collide", disabled: !!S.colOld, onclick: () => document.querySelector('[data-cmd="collide"]').click() }, "Choose…")),
+      line("seen", pick("detail", [["coarse", "coarse (8 k faces)"], ["normal", "normal (25 k faces)"], ["fine", "fine (60 k faces)"], ["full", "full (the CAD's mesh)"]]))),
+    grp("Where", row(h("select", { id: "as-to", style: "flex: 1; min-width: 0", onchange: (e) => { S.asset.to = e.target.value === NEWF ? " " : e.target.value; renderDialog(); } },
+        h("option", { value: "", selected: a.to === "" }, "this model's folder (assets/)"), ...libs.map((d) => h("option", { value: d, selected: d === a.to }, `robotnode's library: ${d}`)), h("option", { value: NEWF, selected: !known }, "another folder…"))),
+      known ? null : row(h("input", { type: "text", id: "as-path", value: a.to.trim(), placeholder: "/path/to/a project's assets", style: "flex: 1", onchange: (e) => { S.asset.to = e.target.value.trim() || " "; renderDialog(); } })),
+      h("div", { class: at.ok === false ? "mc-bad" : "vw-hint" }, at.ok === false ? at.why : at.path ? `${at.path}${at.exists ? " (written by model-crafter before: replaced, its sensors kept)" : " (new)"}` : "checking…"),
+      h("div", { class: "vw-hint" }, "A maker's CAD may not be yours to pass on: see its licence before it goes into a repository.")),
+  ];
+}
+
 function editBody() {
   if (DK.on) return [dkBody(), editState(), diffGroup()];
   const r = S.report, why = scWhyNot(), off = !!why || !S.loaded || !!S.editing;
@@ -1590,14 +1722,15 @@ function openBody() {
     grp("A STEP from yours", row(h("button", { class: "vw-btn small primary", onclick: () => $("upfile").click() }, "Choose a file…"), h("span", { class: "vw-hint", id: "upsay" }, S.upsay || ""))),
     h("div", { class: "vw-hint" }, "The robot's links are carried over to the new file's parts (by name, volume and place).")];
 }
+const newSender = () => Math.random().toString(36).slice(2) + Date.now().toString(36);   // (one file being sent: two tabs' are never mixed)
 async function sendChunks(file, more, tell) {   // -> the last answer
-  const CH = 3 << 20, n = Math.max(1, Math.ceil(file.size / CH));
+  const CH = 3 << 20, n = Math.max(1, Math.ceil(file.size / CH)), sender = newSender();
   let r = null;
   for (let k = 0; k < n; k++) {
     tell(Math.round((100 * k) / n));
     const bytes = new Uint8Array(await file.slice(k * CH, (k + 1) * CH).arrayBuffer());
     let bin = ""; for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
-    r = await api("/api/upload", { name: file.name, index: k, count: n, data: btoa(bin), ...more });
+    r = await api("/api/upload", { name: file.name, index: k, count: n, sender, data: btoa(bin), ...more });
   }
   return r;
 }
@@ -1671,6 +1804,12 @@ function ainsertBody() {
     grp("Where", row(h("label", { class: "k" }, "at mm"), ...[0, 1, 2].map((i) => h("input", { type: "number", step: "any", value: o.t[i], style: "width: 5.6em", onchange: (e) => { o.t[i] = +e.target.value; } })))),
     row(h("button", { class: "vw-btn small primary", disabled: !f || S.editing, onclick: () => runEdit([{ op: "insert", step: f, translate: o.t }], "inserting") }, "Insert")),
     editState(), editReport()];
+}
+async function freeDisk() {   // the undone edits' files
+  const r = await api("/api/leftovers");
+  if (!r.mb) { cue("Nothing to remove: every version kept is the open one or in Undo Edit's list."); return; }
+  if (!confirm(`Remove the files of ${r.files.length} undone edit${r.files.length === 1 ? "" : "s"} (${r.mb} MB)?\n${r.files.slice(0, 12).join("\n")}${r.files.length > 12 ? "\n…" : ""}\n\nThis cannot be undone. The open version and those Undo Edit goes back to stay.`)) return;
+  await api("/api/leftovers", {}); cue(`${r.mb} MB freed.`);
 }
 async function undoEdit() {
   const r = await api("/api/edits"); const last = (r.edits || []).slice(-1)[0];
@@ -1796,12 +1935,12 @@ function shell() {
     joints: () => openDialog("joints"), simhome: () => sim("home"), simsweep: () => sim("sweep"), simrandom: () => sim("random"), simoff: () => sim("off"),
     colourlinks: () => dkLeave("The links' colours are shown") || tintMode(S.tint === "links" || S.tint === true ? false : "links"),
     colourparts: () => dkLeave("The part colours are shown") || tintMode(S.tint === "colors" ? false : "colors"),
-    studio: () => openDialog("studio"),
+    studio: () => openDialog("studio"), asset: () => openDialog("asset"), collide: () => dkLeave("The collision parts are shown") || openDialog("collide"),
     arrows: () => { const o = ["auto", "all", "open", "off"]; S.arrows = o[(o.indexOf(S.arrows) + 1) % 4]; arrowsSync(); cue(`Joint arrows: ${{ auto: "as the step needs (the open joint while editing, every joint otherwise)", open: "the open joint", all: "every joint", off: "none" }[S.arrows]}.`); },
     measure: () => openDialog("measure"), mass: () => openDialog("mass"), review: () => openReview(),
     tempaxes: () => { dkLeave("Axes are drawn"); S.axAll = !S.axAll; document.querySelector('[data-cmd="tempaxes"]').classList.toggle("on", S.axAll); axLines(); },
     urdf: () => openDialog("urdf"),
-    adelete: () => openDialog("adelete"), amove: () => openDialog("amove"), areplace: () => openDialog("areplace"), ainsert: () => openDialog("ainsert"), aundo: undoEdit,
+    adelete: () => openDialog("adelete"), amove: () => openDialog("amove"), areplace: () => openDialog("areplace"), ainsert: () => openDialog("ainsert"), aundo: undoEdit, afree: freeDisk,
   };
   for (const b of document.querySelectorAll(".rb-big[data-cmd]")) b.addEventListener("click", () => { const f = cmd[b.dataset.cmd]; if (f) f(); });
   for (const b of document.querySelectorAll("#navbar [data-nav]")) b.addEventListener("click", () => nav(b.dataset.nav));
@@ -1853,7 +1992,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("upfile").addEventListener("change", (e) => uploadStep(e.target.files[0]));
   vw.on("status", (d) => say(d.text, d.loaded ? "ok" : ""));
   vw.on("reloading", (d) => { S.loaded = false; say(`opening ${d.file}…`); cue(`Opening ${d.file}: reading it (a new file: some seconds, a minute or more for a big one).`); });
-  vw.on("loaded", async (d) => { S.upsay = ""; S.urdfOpts = null; S.studioFolder = null; S.refCmp = null; if (d.report) S.report = { ...d.report, file: d.file }; const edited = S.robotSaid && S.robotSaid.length; await load();
+  vw.on("loaded", async (d) => { S.upsay = ""; S.urdfOpts = null; S.studioFolder = null; S.asset = null; S.refCmp = null; if (d.report) S.report = { ...d.report, file: d.file }; const edited = S.robotSaid && S.robotSaid.length; await load();
     if (S.dlg && S.dlg.snap) S.dlg.snap = JSON.stringify(S.spec);   // (the parts are numbered anew: Cancel goes back to this)
     dkLoaded(d);
     if (d.failed) { S.awaitDiff = false; cue(d.failed); return; }
@@ -1861,6 +2000,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (d.report && S.dlg) renderDialog(); else if (d.report && !edited) cue(`Opened ${d.file}: ${d.report.kept} of the robot's parts carried over, ${d.report.lost.length} not found.`); });
   vw.on("edit", (d) => { if (SC.putBack) SC.putBack(d); dkEdit(d); S.editSay = d.log; S.editing = d.state === "running"; if (d.robot) S.robotSaid = d.robot; cue(d.log); if (S.dlg) renderDialog(); });
   vw.on("view", (d) => { const was = S.sel.join(","); viewSync(d); if (S.sel.join(",") !== was) { renderAll(); if (S.sel.length === 1) reveal(S.sel[0]); } });
+  vw.on("spec", robotChanged);
   vw.on("axis_picked", axisPicked);
   vw.on("colors", () => loadColours());
   vw.on("sim", (d) => { const was = S.sim && S.sim.running; S.sim = d; simLive(); dkMove(); if (S.nav === "robot" && !S.dragging && was !== d.running) renderLinkCard(); });
@@ -1871,10 +2011,12 @@ document.addEventListener("DOMContentLoaded", () => {
   vw.on("picked", (d) => {
     const L = S.spec.links[d.link]; if (!L) return;
     if (d.joint) L.joint = d.joint;
+    if (d.rev && !saveT && !S.flight) S.rev = d.rev;
     const inf = d.info || {};
     S.pickSay = inf.kind === "cylinder" ? `picked: a bore or shaft Ø ${fmt(inf.radius_mm * 2)} mm, ${inf.faces} face${inf.faces > 1 ? "s" : ""}` : inf.kind === "plane" ? `picked: a flat flange (${inf.faces} face${inf.faces > 1 ? "s" : ""})` : "no bore, shaft or flange in these faces: click others";
     cue(S.pickSay); renderRobotNav(); if (S.dlg) renderDialog();
   });
+  vw.on("asset", (d) => { S.asset = { ...(S.asset || {}), job: d }; if (d.state === "done") S.asset.asked = null; if (S.dlg && S.dlg.kind === "asset") renderDialog(); });
   vw.on("job", (d) => { S.job = d; if (d.state === "done") { S.jobSig = S.exportSig || specSig(); if (d.result.studio) S.studioChk = null; } renderFlow(); if (S.dlg && (S.dlg.kind === "urdf" || S.dlg.kind === "studio")) renderDialog(); if (d.state !== "running") cue(d.state === "done" ? (d.result.validation.ok ? "The URDF passed every check: the robot folder is written." : "Some checks failed: see Create URDF.") : `Export failed: ${d.error}`); });
   document.addEventListener("keydown", (e) => {
     const t = e.target; if (t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) || e.altKey || !S.loaded) return;

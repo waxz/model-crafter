@@ -14,6 +14,7 @@ A part is named by its place in the tree, "Root.Group.Part." (as FreeCAD's selec
 """
 import json
 import os
+import sys
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -236,7 +237,7 @@ def open(path):
     d = App.newDocument("Robot")
     V.update(doc=d.Name, path=path, pose=None, prints={}, shapes={}, hidden=set())
     ImportGui.insert(name=path, docName=d.Name, merge=False, useLinkGroup=True)
-    if os.path.dirname(path) == "/tmp/mc":   # (the browser's copy in its memory; on this machine it is the robot's own file)
+    if sys.platform == "emscripten" and os.path.dirname(path) == "/tmp/mc":   # (the browser's copy in its memory; on this machine it is the robot's own file)
         os.remove(path)
     t.append(time.time())
     d.clearUndos()

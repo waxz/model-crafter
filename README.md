@@ -8,9 +8,11 @@ A STEP assembly in the browser, made into a robot. One local web page: the 3D vi
 python -m model_crafter ARM.step [--out DIR] [--port 8300]
 ```
 
-The page opens, reads and writes files as you. On this machine only (the default) it asks for nothing. With `--host` for other machines or
+The page opens, reads and writes files as you. On this machine only (the default) it asks for nothing, and
+refuses the machine's other accounts (Linux). With `--host` for other machines or
 `--allowed-hosts` (a tunnel) it asks for a key: open the address it prints (`…/?key=…`) once in each browser. The key is new at each start,
-or `$MODEL_CRAFTER_KEY`. Without https the key and the files travel unencrypted.
+or `$MODEL_CRAFTER_KEY` (when that is set, it is asked for on this machine too). An export replaces `DIR/robot/` and `DIR/project.yaml` only
+when model-crafter wrote them. The page may be open twice: a change made in one shows in the other, and one made on an older robot is refused. Without https the key and the files travel unencrypted.
 
 ![The workflow bar under the ribbon, the Robot navigator with its marks, the joints' axes in the 3D view](docs/images/1-overview.png)
 
@@ -191,9 +193,10 @@ line** at the bottom says what to do next, beside the status (selection, parts, 
   another way is the same robot), and the mass each carries. On the reBot it finds j3–j6 turning the other way from Seeed's URDF
   (flip them to match the real motors), the robot turned 180°, and the mass.
 - **Edit the assembly** (Assembly → Delete Parts, Move / Rotate, Replace Part, Insert Part, Undo Edit): done on the server with
-  OpenCascade (`assembly_edit.py`), on the STEP itself: each edit writes a new version (`DIR/steps/<file>.eN.step`) and opens it;
+  OpenCascade (`assembly_edit.py`), on the STEP itself: each edit writes a new version (`DIR/steps/<file>.eN.step`) and opens it: seen at once, the saved file read back
+  and compared after (another edit or an export waits for that; a file that cannot be read back takes the edit back);
   the robot's links are carried over exactly (the edit moves the robot's record of the parts it moved); Undo Edit opens the
-  version before, with the robot as it was. A sub-assembly whose parts are all selected is deleted or moved as a whole. A link whose parts
+  version before, with the robot as it was; Free Disk Space removes the files of undone edits (about 54 MB an edit for the reBot). A sub-assembly whose parts are all selected is deleted or moved as a whole. A link whose parts
   all moved takes its joint, frame, given inertia, correction and tool point along (the links on it stay unless they are moved too); one
   moved in part keeps its joint, and the cue line says so. A part inside a sub-assembly that is placed more than once is refused: the edit
   would change every copy.
@@ -244,6 +247,47 @@ its effort.
 definition, saved as it is edited; robot-studio's `cad_robot.json` is the same format: `--spec` starts from one), `robot/`
 (`<name>.urdf`, its meshes, `<name>.yaml`: a robotnode config with the joints, the tip and drives from the efforts) and
 `project.yaml`: [robot-studio](https://github.com/waxz/robot-studio) opens `DIR` and moves the robot in MuJoCo, Steel or Isaac Sim.
+
+## A fixed asset instead of a robot (`asset.py`)
+
+A STEP of equipment that stands still (a table, a cabinet, a bin, a fence, a fixture) becomes an asset of robotnode's world without links or
+joints: *Export → Export Asset*, or
+
+```
+python -m model_crafter asset FILE.step --out DIR [--name N] [--to .../robotnode/assets/library] [--up z|y|x] [--turn DEG] [--kind work_table]
+```
+
+It writes `<name>/<name>.urdf` (one fixed link), `meshes/` and `asset.yaml`. What is seen: a mesh a colour, cut down to the detail. What
+collides, a part at a time: a box or a cylinder when the part fills 97 % of one; a part of flat square faces cut into boxes (a bin stays
+open); a slim profile or tube as the bar round it; the rest in convex pieces, small or nearly convex parts as their hull. Fasteners and
+parts under 3 % of the size do not collide. The result is compared with what is seen, looking straight down, and a closed hollow or a
+part that does not collide is said. That check does not see an opening in a side.
+
+**Which parts collide is yours to choose** (*Export → Collision Parts*, or a right click on a part): only a pusher's plate, the wheels, a
+belt and its rails, say. The view shows it: orange collides, grey is only seen (things pass through it), red is a sensor's beam. A part collides
+as it fits, as a box, a cylinder or a hull round it (however small it is), or not at all; the parts without a choice do as one setting
+says: collide as they fit, in convex pieces, or not at all. The choices are kept in `robot.json` ("collide") and hold for Create URDF too, where
+the shapes are always convex hulls (the own engine; SolidCraft's ignores them). Change them and export again: what was written by hand into the
+asset.yaml stays. Without the page, by the parts' names:
+
+```
+python -m model_crafter asset FILE.step --out DIR --collision none --collide plate --collide "*_tyre=cylinder" --collide "ray_*=curtain" --no-collide "leg_*"
+```
+
+**A sensor's beam** collides with nothing: robotnode's sensors look along a line. Draw a slim rod from where the sensor looks to where it ends
+and choose it as *Sensor beam* (a photo-eye) or *Light curtain* (all such rods together: one laser banner; 16, 24 or 32 of them). It becomes the
+asset.yaml's `sensors`, not a shape: not drawn, not weighed. A beam on a link that moves does not move with it; the export says so.
+
+- `--to` a library of robot-studio's: listed there by its name. Elsewhere: named in project.yaml by its URDF's path. A folder model-crafter
+  did not write is never replaced; the sensors (beams) and description written by hand into asset.yaml are kept by the next export.
+- Flat sheets, frames and boxes take under a second. Curved castings are split by V-HACD: the reBot's 326 parts, the worst case tried,
+  took 69 s and made 641 shapes, too many for a busy world.
+- **A machine** (a belt, a pusher, a lift, a turntable): `--joints` writes one link a link of the robot definition (`DIR/robot.json`, made in the
+  page as a robot's is, or `--spec FILE`), with its joints, limits and masses. The asset.yaml then also has `surfaces` (which links carry
+  parcels, how fast), `actuators` (each joint's motor and what its positions are called; one a joint is written when there is none) and
+  `accel`: yours to change, kept by the next export (robotnode/README.md "Machines from files" has the format). Export it without
+  `--joints` again: refused, its joints would be lost. In the page: Export Asset, "a machine: with its links and their joints". world-studio's `examples/crafted_line`
+  is a line of seven such machines.
 
 ## Install
 

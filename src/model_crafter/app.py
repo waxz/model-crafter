@@ -53,6 +53,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 import traceback
@@ -64,8 +65,8 @@ import numpy as np
 from model_crafter import design as dsg
 from model_crafter import export as ex
 from model_crafter import freecad_native, solidcraft
-from model_crafter.model import Model, auto_joints, clean_build, clean_correction, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, given_masses, links_from_subs, materials, new_joint, part_category, part_mass_model, parts_diff
-from model_crafter.step_parts import write_atomic
+from model_crafter.model import Model, auto_joints, clean_build, clean_collide, clean_correction, clean_frame, clean_inertial, clean_name, clean_part_mass, clean_reference, clean_tip, given_masses, links_from_subs, materials, new_joint, part_category, part_mass_model, parts_diff
+from model_crafter.step_parts import same_scan, write_atomic
 from model_crafter.worker import WORKER
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -94,10 +95,51 @@ ISOLATED = {"Document-Isolation-Policy": "isolate-and-require-corp", "Cross-Orig
             "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "same-origin"}
 
 
-PAGE = {"Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "credentialless", "Cross-Origin-Resource-Policy": "same-origin"}
+PAGE = {"Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "credentialless", "Cross-Origin-Resource-Policy": "same-origin",
+        "Content-Security-Policy": "frame-ancestors 'self'"}   # (shown inside no other site's page)
 
 
 FREECAD_DOES = {"open", "again", "tick", "select", "show", "fit", "copies", "edit", "changes", "settle", "pose_on", "pose", "pose_off"}   # (of web/freecad_view.py, for the page)
+
+
+def peer_account(client: tuple, port: int) -> tuple[int, int] | None:
+    """(the account, the socket's inode) at the other end of a connection made on this machine, or None: not told (Linux only)."""
+    import socket
+
+    try:
+        four = "." in client[0]
+        ip = socket.inet_aton(client[0].removeprefix("::ffff:")) if four else socket.inet_pton(socket.AF_INET6, client[0])
+        host = "".join(ip[k:k + 4][::-1].hex() for k in range(0, len(ip), 4)).upper()
+        ends = {f"{host}:{client[1]:04X}"} | ({f"0000000000000000FFFF0000{host}:{client[1]:04X}"} if four else set())
+        for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+            for line in Path(f).read_text().splitlines()[1:]:
+                x = line.split()
+                if x[1] in ends and x[2].endswith(f":{port:04X}"):
+                    return int(x[7]), int(x[9])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def stranger(client: tuple, port: int) -> bool:
+    """Another account of this machine (not this one's, nor root's: WSL and tunnels pass a browser's connections on as root)."""
+    who = peer_account(client, port) if hasattr(os, "getuid") and is_local(client[0].removeprefix("::ffff:")) else None
+    return who is not None and who[0] != os.getuid() and not (who[0] == 0 and who[1])
+
+
+class _Body:
+    """A request's body, counted as it is read: what a refused request leaves of it is thrown away, never read as another request."""
+
+    def __init__(self, f, n: int):
+        self.f, self.left = f, n
+
+    def read(self, n: int = -1) -> bytes:
+        d = self.f.read(self.left if n is None or n < 0 else min(n, self.left))
+        self.left -= len(d)
+        return d
+
+    def __getattr__(self, k):
+        return getattr(self.f, k)
 
 
 def ws_accept(key: str) -> str:
@@ -180,6 +222,37 @@ def _webui_class():
             class Handler(vs._Handler):
                 ui = self
 
+                def parse_request(h):  # noqa: N805
+                    """A request with a body ends its connection: bytes a page hid behind a refused one are never taken for a request."""
+                    h.rfile = getattr(h, "_whole", h.rfile)
+                    if not super().parse_request():
+                        return False
+                    n = (h.headers.get("Content-Length") or "0").strip()
+                    if not n.isdecimal() or h.headers.get("Transfer-Encoding") or len(h.headers.get_all("Content-Length") or []) > 1:
+                        h.send_error(400, "a body with one Content-Length")   # (ends the connection)
+                        return False
+                    h._last = int(n) > 0
+                    if h._last:
+                        h.close_connection = True
+                        h._whole, h.rfile = h.rfile, _Body(h.rfile, int(n))
+                    return True
+
+                def end_headers(h):  # noqa: N805
+                    if getattr(h, "_last", False) and not any(x.lower().startswith(b"connection:") for x in getattr(h, "_headers_buffer", [])):
+                        h.send_header("Connection", "close")
+                    super().end_headers()
+
+                def do_POST(h):  # noqa: N805
+                    try:
+                        super().do_POST()
+                    finally:
+                        if isinstance(h.rfile, _Body) and 0 < h.rfile.left <= 1 << 22:   # (read, so that the answer is not lost with the connection)
+                            h.connection.settimeout(2)
+                            try:
+                                h.rfile.read()
+                            except OSError:
+                                pass
+
                 def do_GET(h):  # noqa: N805
                     path = urlparse(h.path).path
                     for prefix, find in mounts.items():
@@ -227,7 +300,14 @@ def _webui_class():
 
                 def _guard(h, post=False):  # noqa: N805
                     """The key too, when there is one: once in the address (?key=...), then in a cookie the page's scripts cannot read."""
-                    if h.ui.key:
+                    if not h.ui.key:
+                        if not hasattr(h, "_stranger"):   # (once a connection)
+                            h._stranger = stranger(h.client_address, h.server.server_address[1])
+                        if h._stranger:
+                            h.close_connection = True
+                            h._send(403, b"This model-crafter belongs to another account of this machine.", "text/plain; charset=utf-8")
+                            return False
+                    else:
                         name = f"mc_key_{h.ui.port}"
                         jar = dict(x.strip().split("=", 1) for x in (h.headers.get("Cookie") or "").split(";") if "=" in x)
                         if not hmac.compare_digest(jar.get(name, "").encode(), h.ui.key.encode()):
@@ -246,7 +326,7 @@ def _webui_class():
                     if rel == "ws":
                         return h._screen()
                     if rel == "":
-                        return h._send(200, (WEB / "freecad_native.html").read_bytes(), "text/html; charset=utf-8", PAGE)
+                        return h._send(200, (WEB / "freecad_native.html").read_bytes().replace(b"{{TOKEN}}", h.ui.token.encode()), "text/html; charset=utf-8", PAGE)
                     return h._stream(root, rel.removeprefix("novnc/"), PAGE)
 
                 def _screen(h):  # noqa: N805
@@ -254,7 +334,8 @@ def _webui_class():
                     key = h.headers.get("Sec-WebSocket-Key")
                     if h.headers.get("Upgrade", "").lower() != "websocket" or not key:
                         return h._json({"error": "a websocket"}, 400)
-                    if not h.headers.get("Origin"):   # (a page always names itself; _guard has checked that it is this server's)
+                    typed = (parse_qs(urlparse(h.path).query).get("token") or [""])[0]   # (the page's, as every POST has it)
+                    if not h.headers.get("Origin") or not hmac.compare_digest(typed.encode(), h.ui.token.encode()):   # (a page always names itself; _guard has checked that it is this server's)
                         return h._send(403, b"forbidden", "text/plain")
                     try:
                         up = freecad_native.NATIVE.screen()
@@ -288,6 +369,8 @@ def _webui_class():
                     return h._stream(root, rel, ISOLATED)
 
                 def _stream(h, root: Path, rel: str, extra: dict | None = None, encoding: str = "", ext: str = ""):  # noqa: N805
+                    if "\0" in rel:
+                        return h._json({"error": "not found"}, 404)
                     p = (root / rel).resolve()
                     if root.resolve() not in p.parents or not (p.is_file() or ext):
                         return h._json({"error": "not found"}, 404)
@@ -322,6 +405,7 @@ def _webui_class():
 
 
 HEX = re.compile(r"#[0-9a-fA-F]{6}")   # a colour bound to a part or a link
+COLLIDE_RGB = {"yes": (235, 125, 40), "no": (188, 194, 204), "ray": (215, 35, 45)}   # (a part that collides, one only seen, a sensor's beam)
 LINK_RGB = [(70, 120, 220), (230, 120, 50), (60, 170, 100), (200, 70, 150), (215, 180, 40), (50, 180, 195), (140, 100, 215), (175, 120, 80),
             (110, 150, 50), (225, 80, 90)]
 # the standard views (Z up, as STEP assemblies mostly are): the direction from the parts to the camera, the camera's up
@@ -368,6 +452,9 @@ def _view_class():
     return View
 
 
+CHECKING = "the check of the saved file"   # (busy with it: what needs the file waits for it, it is not refused)
+
+
 class Crafter:
     def __init__(self, model: Model, host: str = "127.0.0.1", port: int = 8300, allowed_hosts=()):
         from viser_webui import ApiError, Views
@@ -381,16 +468,20 @@ class Crafter:
         self.ui.viser.scene.set_background_image(np.full((2, 2, 3), (46, 52, 64), dtype=np.uint8), format="png")
         self.view = _view_class()(_Scene(self.ui.viser), self)
         self.views = Views(self.ui, bounds=self._bounds)
-        self.uploads: dict = {}   # {a file being sent: its next chunk}
+        self.uploads: dict = {}   # {a file being sent, by whom: its next chunk}
         self.lock = threading.RLock()
         self.lock_take = threading.Lock()
+        self.lock_chunks = threading.Lock()
         self.lock_busy = threading.Lock()
+        self.checked = threading.Event()   # (not set: the edit seen in the page is not read back from its file yet)
+        self.checked.set()
         self.busy = "opening the file"   # (what runs that nothing else may run beside: _begin)
         self.design_job = {"state": "none", "log": ""}
         self.design_bodies: dict = {}   # {STEP: the bodies of the design open in the page, after its edits}
         self.status = "reading the file…"
         self.loaded = False
         self.job = {"state": "idle"}
+        self.asset_job = {"state": "idle"}
         self.tint_on = False
         self.step_colors = None   # the STEP's colours (step_colors.py), read after the file
         self.arrows = "open"
@@ -419,28 +510,130 @@ class Crafter:
         self.status = s
         self.ui.publish("status", {"text": s, "loaded": self.loaded})
 
+    def rev(self) -> str:
+        """The robot as it is now, in short: a page saves its own only over the one it has read."""
+        with self.lock:
+            return hashlib.sha256(json.dumps([str(self.model.step), self.model.spec], sort_keys=True).encode()).hexdigest()[:16]
+
+    def _same_file(self, b: dict) -> None:
+        if b.get("of") and str(b["of"]) != str(self.model.step):   # (the parts' numbers are of the STEP the page shows)
+            raise self.ApiError(f"changed elsewhere: another file was opened meanwhile ({self.model.step.name})", 409)
+
+    def _robot(self, path: str):
+        """A POST route that reads or changes the robot: only for the STEP the page shows; its answer has the robot's rev, the other tabs hear of a change."""
+        def route(fn):
+            def do(b):
+                self._same_file(b)
+                was = self.rev()
+                out = fn(b)
+                now = self.rev()
+                if isinstance(out, dict) and out.get("spec") is not None:
+                    out = {**out, "rev": now}
+                if now != was:
+                    self.ui.publish("spec", {"rev": now})
+                return out
+            return self.ui.post(path)(do)
+        return route
+
     def _begin(self, what: str) -> None:
         """Only one of these at a time: opening a file, an edit, an export (each replaces or reads the robot and its files)."""
+        self._settled()
         with self.lock_busy:
             if self.busy:
                 raise self.ApiError(f"{self.busy} is running: try again when it is done")
             self.busy = what
 
+    def _settled(self) -> None:
+        """An edit's file that is being checked: waited for. Taken back, or its parts in another order: what was asked is not of these parts."""
+        m = self.model
+        if self.busy == CHECKING:
+            self.checked.wait(300)
+        if self.model is not m:
+            raise self.ApiError("changed elsewhere: the file was opened anew meanwhile: look at it, and ask again", 409)
+
     def _end(self) -> None:
         self.busy = ""
+        self.checked.set()
 
-    def _load(self, model: Model | None = None, was: list | None = None, now: dict | None = None, had: bool = False, undone: dict | None = None) -> None:
+    def _load(self, model: Model | None = None, was: list | None = None, now: dict | None = None, had: bool = False, undone: dict | None = None,
+              edited: bool = False, shown: bool = False, why: str = "") -> None:
+        check = None
         try:
-            self._load_it(model, was, now, had, undone)
+            self._load_it(model, was, now, had, undone, edited, shown, why)
+            if shown and self.model is model and self.loaded and model.info.get("unchecked"):
+                check = threading.Thread(target=self._check, args=(model,), daemon=True)
         finally:
-            self._end()
+            if check is not None and self.checked.is_set():
+                self.checked.clear()
+                self.busy = CHECKING   # (from the edit to its check: nothing gets in between)
+                check.start()
+            else:
+                self._end()
 
-    def _load_it(self, model, was, now, had: bool, undone: dict | None) -> None:
-        """was: the parts before an edit made elsewhere (SolidCraft's editor in the page): what it changed is told with "loaded".
-        had: a file is open: it stays open when this one cannot be read. undone: the edit that opening this one takes back."""
-        m, old = model or self.model, self.model
+    def _check(self, m: Model) -> None:
+        """The file an edit wrote, read back while its parts are seen from memory: the same (then the parts' labels and numbers are taken from it),
+        in another order (opened as it is in the file), or not readable (the edit is taken back)."""
+        tmp = m.cache.with_name(m.cache.name + ".check")
+        going = False   # (true: another file is being opened, which ends it)
         try:
-            m.load(log=lambda s: self._say(s[-200:]))
+            self._say(f"{len(m.parts)} parts · checking the saved file")
+            shutil.rmtree(tmp, ignore_errors=True)
+            try:
+                WORKER.run({"do": "scan", "step": str(m.step), "out": str(tmp)})
+                found = json.loads((tmp / "parts.json").read_text(encoding="utf-8"))
+            except (RuntimeError, OSError, ValueError) as e:
+                self._take_back(m, str(e))
+                going = True
+                return
+            differs = same_scan(m.parts, found["parts"]) if found.get("stamp") == m.info.get("stamp") else "saved over meanwhile"
+            if differs:
+                print(f"{m.step.name} opened again from its file: {differs}", flush=True)
+                shutil.rmtree(m.cache, ignore_errors=True)
+                tmp.replace(m.cache)
+                self.open_step(m.step, mine=True, edited=False)
+                going = True
+                return
+            with self.lock:
+                for p, q in zip(m.parts, found["parts"]):
+                    p.update({k: q[k] for k in ("path", "exact", "vol_cm3", "kind", "ext_mm", "bbox_mm")})
+                m.info.pop("unchecked", None)
+                write_atomic(m.cache / "parts.json", json.dumps(m.info))
+            self._say(f"{len(m.parts)} parts")
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self._say(f"the saved file was not checked: {e}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not going:
+                self._end()
+
+    def _take_back(self, m: Model, e: str) -> None:
+        """An edit whose file cannot be read back: the version before it opened, with its robot; the robot as it was by now kept beside it."""
+        hist = self._history()
+        if not hist or hist[-1].get("after") != str(m.step):
+            raise RuntimeError(e)
+        last = hist.pop()
+        kept = m.out / "steps" / f"{m.step.stem}.unsaved.robot.json"
+        with self.lock:
+            self.loaded = False   # (no change of the robot written over the one put back)
+            if m.spec_file.is_file():
+                write_atomic(kept, m.spec_file.read_text(encoding="utf-8"))
+            if (snap := Path(last["robot"])).is_file():
+                write_atomic(m.spec_file, snap.read_text(encoding="utf-8"))
+            self._save_history(hist)
+        self.loaded = True
+        self.open_step(Path(last["before"]), mine=True, edited=False,
+                       why=f"The edit ({last.get('summary') or 'an edit'}) is taken back: its file could not be read again ({e}). The robot as it was then: steps/{kept.name}")
+
+    def _load_it(self, model, was, now, had: bool, undone: dict | None, edited: bool = False, shown: bool = False, why: str = "") -> None:
+        """was: the parts before an edit made elsewhere (SolidCraft's editor in the page): what it changed is told with "loaded".
+        had: a file is open: it stays open when this one cannot be read. undone: the edit that opening this one takes back.
+        edited: this one is what an edit has just made (when it cannot be read, that edit is taken back; a file saved over from outside is not one)."""
+        m, old = model or self.model, self.model
+        read = self._file_stamp(m.step)
+        said = why   # (told with this file: why it is opened)
+        try:
+            m.load(log=lambda s: self._say(s[-200:]), unchecked=shown)
             with self.lock:
                 self.model = m
                 self.view.load(m.cache)
@@ -453,26 +646,30 @@ class Crafter:
             threading.Thread(target=self._read_exact, daemon=True).start()
             self.draw_tint()
             self.draw_arrows()
-            self._say(f"{len(m.parts)} parts")
+            self._say(said or f"{len(m.parts)} parts")
             self.diff = None
             if was is not None:
                 d = parts_diff(was, m.parts_with_middles(), now)
                 self.diff = {**d, "file": m.step.name, "given": given_masses(m.spec, [c["id"] for c in d["changed"]])}
-            self.ui.publish("loaded", {"report": m.remap_report, "file": m.step.name, "diff": self.diff})
+            self.ui.publish("loaded", {"report": m.remap_report, "file": m.step.name, "diff": self.diff, **({"failed": said} if said else {})})
+            self._prune()
         except Exception as e:  # noqa: BLE001
             why = f"failed: {e}"
             if had and self.model is old:
                 hist = self._history()
+                taken = undone is not None
                 if undone:
                     hist.append(undone)
-                elif hist and hist[-1].get("after") == str(m.step):   # (the edit's file: the robot as it was before the edit)
-                    snap = Path(hist.pop()["robot"])
+                elif edited and hist and hist[-1].get("after") == str(m.step):   # (the edit's file: the robot as it was before the edit)
+                    snap, taken = Path(hist.pop()["robot"]), True
                     if snap.is_file():
                         write_atomic(old.spec_file, snap.read_text(encoding="utf-8"))
                         old.load_spec()
                 old.save_spec()   # (the open file's robot, as it is in memory)
-                if undone or was is not None or hist:
+                if taken:
                     self._save_history(hist)
+                if m.step == old.step:   # (saved over with something that cannot be read: read again when it is saved again)
+                    self._stamp = read
                 self.loaded = True
                 why = f"{m.step.name} could not be read, {old.step.name} stays open: {e}"
                 self.ui.publish("loaded", {"report": None, "file": old.step.name, "failed": why})
@@ -486,8 +683,10 @@ class Crafter:
         except OSError:
             return None
 
-    def open_step(self, step: Path, was: list | None = None, now: dict | None = None, mine: bool = False, undone: dict | None = None) -> None:
-        """Another STEP (or the open one, edited): read, and the robot's links carried over to its parts."""
+    def open_step(self, step: Path, was: list | None = None, now: dict | None = None, mine: bool = False, undone: dict | None = None,
+                  edited: bool | None = None, shown: bool = False, why: str = "") -> None:
+        """Another STEP (or the open one, edited): read, and the robot's links carried over to its parts. edited: what an edit has just made
+        (mine, and no undo). shown: its parts are there from memory (worker.py's "show"), the file is checked after. why: told with it."""
         step = Path(step).expanduser().resolve()
         if step.suffix.lower() not in (".step", ".stp") or not step.is_file():
             raise self.ApiError(f"not a STEP file: {step}")
@@ -504,7 +703,43 @@ class Crafter:
         had, self.loaded = self.loaded, False
         self._say(f"opening {step.name}")
         self.ui.publish("reloading", {"file": step.name})
-        threading.Thread(target=self._load, args=(m, was, now, had, undone), daemon=True).start()
+        threading.Thread(target=self._load, args=(m, was, now, had, undone, mine and undone is None if edited is None else edited, shown, why), daemon=True).start()
+
+    # ---------------------------------------------------------------- the disk
+    def _versions(self) -> tuple[set, set]:
+        """(the edits' STEP files that are the open one or in Undo Edit's list, those that are not: undone)."""
+        used = {str(self.model.step)} | {str(h.get(k)) for h in self._history() for k in ("before", "after")}
+        made = {str(f) for f in (self.model.out / "steps").glob("*") if re.fullmatch(r".+\.e\d+\.(step|stp)", f.name, re.I)}
+        return used, made - used
+
+    def _caches(self) -> dict:
+        """{cache folder: the STEP it was read from}."""
+        out = {}
+        for f in (self.model.out / "cache").glob("*/parts.json"):
+            try:
+                out[f.parent] = str(json.loads(f.read_text(encoding="utf-8")).get("source"))
+            except (OSError, ValueError):
+                pass
+        return out
+
+    def _prune(self) -> None:
+        """The meshes of the edits' older versions let go (made again when one is opened): the open one's stay, and those the next three Undo Edits need."""
+        try:
+            hist, steps = self._history(), self.model.out / "steps"
+            keep = {str(self.model.step), *(str(h.get("before")) for h in hist[-3:])}
+            for d, src in self._caches().items():
+                if src not in keep and Path(src).parent == steps and re.search(r"\.e\d+\.(step|stp)$", src, re.I) and d != self.model.cache:
+                    shutil.rmtree(d, ignore_errors=True)
+        except (OSError, ValueError) as e:
+            print(f"old meshes not removed: {e}", flush=True)
+
+    def leftovers(self) -> list[Path]:
+        """The files of undone edits: their STEP, the robot kept with it, its design and meshes. Nothing here opens them again."""
+        _used, undone = self._versions()
+        out = []
+        for f in map(Path, sorted(undone)):
+            out += [f, f.with_name(f"{f.stem}.before.robot.json"), self.model.out / "design" / f"{f.stem}.sc", self.model.out / "design" / f"{f.stem}.json"]
+        return [f for f in out if f.is_file()] + [d for d, src in self._caches().items() if src in undone]
 
     def _history(self) -> list:
         f = self.model.out / "steps" / "edits.json"
@@ -540,6 +775,7 @@ class Crafter:
 
     def _take_parts(self, ids: list[int]) -> dict:
         """The chosen parts written alone (assembly_edit.take), for the editor in the page -> its size and name."""
+        self._settled()   # (the parts are found by their labels in the file)
         m = self.model
         ids = sorted({int(i) for i in ids})
         if not ids or any(m.part(i) is None for i in ids):
@@ -567,6 +803,8 @@ class Crafter:
 
     def _make_design(self, m: Model) -> None:
         def say(s, state="running"):
+            if self.model.step != m.step:
+                return   # (another file is open by now: its own job is not written over by this one's)
             self.design_job = {"state": state, "log": str(s)[-300:], "step": str(m.step)}
             self.ui.publish("design", self.design_job)
 
@@ -600,6 +838,12 @@ class Crafter:
                 self.design_bodies = {str(dest): dsg.bodies_after(m, change["bodies"], change["paths"], change, res)}
             if shapes and not (res.get("deleted") or res.get("moved") or res.get("replaced") or res.get("inserted")):
                 raise RuntimeError("nothing was changed in the editor: the parts are as they were")
+            try:   # (seen from memory at once: reading the file back takes most of the time, and is done after)
+                WORKER.run({"do": "show", "step": str(dest), "out": str(Model(dest, m.out).cache)})
+                shown = True
+            except RuntimeError as e:
+                print(f"{dest.name} read from its file: {e}", flush=True)
+                shown = False
             with self.lock:   # (no change of the robot between this and the opening: it would be written over it)
                 said = m.save_spec_after_edit(res.get("deleted") or [], res.get("moved") or {}, res.get("replaced") or [], res.get("now"))
                 self.loaded = False
@@ -609,7 +853,7 @@ class Crafter:
             self._save_history(hist)
             tell(f"{summary or 'edited'} in {res.get('seconds')} s: opening the new version", "done", robot=said)
             self.loaded = True   # (as open_step finds it: a file is open)
-            self.open_step(dest, was=was, now=res.get("now"), mine=True)
+            self.open_step(dest, was=was, now=res.get("now"), mine=True, shown=shown)
             going = True
         except Exception as e:  # noqa: BLE001
             self.loaded = True
@@ -676,13 +920,13 @@ class Crafter:
                 J["axis"] = [float(x) for x in inf["axis"]]
                 J["origin_mm"] = [round(float(x) * 1000, 3) for x in inf["axis_centre"]]
                 self.model.save_spec()
-            out["joint"] = J
+            out |= {"joint": J, "rev": self.rev()}
             self.draw_arrows()
         self.ui.publish("picked", out)
 
     def draw_tint(self) -> None:
         """The parts' colours in the 3D view: by link (tint_on == "links" or True), the parts' own (bound, the STEP's, the link's:
-        "colors"), or by kind (off)."""
+        "colors"), whether they collide ("collide"), or by kind (off)."""
         tint = {}
         if self.tint_on in (True, "links"):
             for k, L in enumerate(self.model.spec["links"]):
@@ -691,6 +935,11 @@ class Crafter:
         elif self.tint_on == "colors":
             for pid, hx in self.part_hex().items():
                 tint[pid] = tuple(int(hx[k:k + 2], 16) for k in (1, 3, 5))
+        elif self.tint_on == "collide":
+            from model_crafter.asset import colliding
+            from model_crafter.model import RAYS
+
+            tint = {pid: COLLIDE_RGB["no" if h == "none" else "ray" if h in RAYS else "yes"] for pid, h in colliding(self.model).items()}
         self.view.set_tint(tint)
 
     def part_hex(self) -> dict:
@@ -1010,7 +1259,7 @@ class Crafter:
             return {"file": m.step.name, "path": str(m.step), "out": str(m.out), "status": self.status, "loaded": self.loaded,
                     "parts": [{k: p.get(k) for k in ("id", "name", "group", "kind", "vol_cm3", "ext_mm", "bbox_mm", "tris", "faces")} | {"meshed": p["id"] in m.meshed}
                               for p in m.parts] if self.loaded else [],
-                    "spec": m.spec, "materials": materials(), "solidcraft": bool(solidcraft.cli()), "job": self.job,
+                    "spec": m.spec, "rev": self.rev(), "materials": materials(), "solidcraft": bool(solidcraft.cli()), "job": self.job,
                     "view": self.view_state(), "tint": self.tint_on, "arrows": self.arrows, "open_link": self.open_link,
                     "solidcraft_web": solidcraft_web() is not None, "uploads": 6, "freecad_web": freecad_web() is not None, "freecad_native": freecad_native.folder() is not None, "report": m.remap_report, "diff": getattr(self, "diff", None), "config": m.config}
 
@@ -1048,7 +1297,7 @@ class Crafter:
                 v.set_see_through(bool(b.get("on")))
             elif op == "tint":
                 mode = b.get("mode")
-                self.tint_on = mode if mode in ("links", "colors") else ("links" if b.get("on") is True else False)
+                self.tint_on = mode if mode in ("links", "colors", "collide") else ("links" if b.get("on") is True else False)
                 self.draw_tint()
             elif op == "arrows":
                 self.arrows = b.get("mode") if b.get("mode") in ("off", "open", "all") else "open"
@@ -1172,7 +1421,7 @@ class Crafter:
                 self.aim(list(self.view.shown), "keep")
             return self.view_state()
 
-        @ui.post("/api/spec")
+        @self._robot("/api/spec")
         def spec(b):
             self._need()
             s = b.get("spec")
@@ -1195,9 +1444,12 @@ class Crafter:
                               "correction": clean_correction(L.get("correction"))})
             colors = {str(int(k)): v.lower() for k, v in (s.get("colors") or {}).items() if int(k) in valid and HEX.fullmatch(str(v))}
             with self.lock:
+                if b.get("rev") and b["rev"] != self.rev():   # (saved over by another tab, or an edit: this page has not seen it)
+                    raise E("changed elsewhere: the robot was changed meanwhile (another tab?), and is shown as it is now; your last change is not in it", 409)
+                self._same_file(b)
                 self.model.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
                                    "tip": clean_tip(s.get("tip"), names), "part_mass": clean_part_mass(s.get("part_mass"), valid),
-                                   "build": clean_build(s.get("build")), "reference": clean_reference(s.get("reference"))}
+                                   "collide": clean_collide(s.get("collide"), valid), "build": clean_build(s.get("build")), "reference": clean_reference(s.get("reference"))}
                 self.model.save_spec()
             if "open_link" in b:
                 self.open_link = int(b["open_link"])
@@ -1217,7 +1469,7 @@ class Crafter:
                 spec = self.model.spec
             return {"findings": review.review_spec(self.model, spec, self.link_masses(), axes)}
 
-        @ui.post("/api/motors")
+        @self._robot("/api/motors")
         def motors_api(b):
             """{op: list | set | auto, joint?, motor?}: the actuator library's motors, the one each joint's bore holds (by its part's name),
             and a joint's motor set (its torque, speed, the motor parts' mass; the drive file's armature, friction, damping)."""
@@ -1247,14 +1499,14 @@ class Crafter:
                                 for j, p in pre.items() if p},
                     "library": bool(cat), "spec": self.model.spec if op != "list" else None}
 
-        @ui.post("/api/reference")
+        @self._robot("/api/reference")
         def reference(b):
             """{op: compare | agree | take | calibrate, path?, what?: [senses, facing, limits, masses]}: the robot against its reference URDF (the spec's,
             or path), the spec changed to agree with it, or the reference's whole robot taken over."""
             self._need()
             from model_crafter import review
 
-            from model_crafter.reference import from_reference, need_ref
+            from model_crafter.reference import need_ref
 
             path = clean_reference(b.get("path")) or self.model.spec.get("reference")
             if not path:
@@ -1263,25 +1515,12 @@ class Crafter:
                 file = need_ref(path)
             except ValueError as e:
                 raise E(str(e)) from None
-            if b.get("op") == "take":   # (the reference's robot: its links, joints, frames, limits, inertias; the STEP's parts its shapes)
+            if b.get("op") in ("take", "calibrate"):   # (seconds of work on the parts as they are numbered now: no edit meanwhile)
+                self._begin("the robot being made from its reference")
                 try:
-                    spec, rep = from_reference(self.model, file, log=self._say)
-                except ValueError as e:
-                    raise E(str(e)) from None
+                    return reference_robot(b["op"], path, file)
                 finally:
-                    self._say(f"{len(self.model.parts)} parts")
-                spec["reference"] = path
-                self._new_spec(spec)
-                return {"spec": self.model.spec, "report": rep, "compare": review.compare_spec(self.model.spec, self.link_masses(), file)}
-            if b.get("op") == "calibrate":   # (the inertials given made corrections on what the parts weigh: the parts count again)
-                from model_crafter import calibrate
-
-                spec = json.loads(json.dumps(self.model.spec))
-                rows = calibrate.calibrate(self.model, spec)
-                if not rows:
-                    raise E("no link has a given inertial: Take the reference's robot, or Make it agree → inertias, first")
-                self._new_spec(spec)
-                return {"spec": self.model.spec, "links": rows, "compare": review.compare_spec(self.model.spec, self.link_masses(), file)}
+                    self._end()
             if b.get("op") == "agree":
                 with self.lock:
                     spec, done = review.make_agree(self.model.spec, self.link_masses(), file, list(b.get("what") or []))
@@ -1297,6 +1536,29 @@ class Crafter:
                 r["limits"] = [list(x) if x else None for x in r["limits"]]
             return {"compare": c}
 
+        def reference_robot(op, path, file):
+            from model_crafter import review
+            from model_crafter.reference import from_reference
+
+            if op == "take":   # (the reference's robot: its links, joints, frames, limits, inertias; the STEP's parts its shapes)
+                try:
+                    spec, rep = from_reference(self.model, file, log=self._say)
+                except ValueError as e:
+                    raise E(str(e)) from None
+                finally:
+                    self._say(f"{len(self.model.parts)} parts")
+                spec["reference"] = path
+                self._new_spec(spec)
+                return {"spec": self.model.spec, "report": rep, "compare": review.compare_spec(self.model.spec, self.link_masses(), file)}
+            from model_crafter import calibrate   # (calibrate: the inertials given made corrections on what the parts weigh: the parts count again)
+
+            spec = json.loads(json.dumps(self.model.spec))
+            rows = calibrate.calibrate(self.model, spec)
+            if not rows:
+                raise E("no link has a given inertial: Take the reference's robot, or Make it agree → inertias, first")
+            self._new_spec(spec)
+            return {"spec": self.model.spec, "links": rows, "compare": review.compare_spec(self.model.spec, self.link_masses(), file)}
+
         @ui.get("/api/configs")
         def configs_list(q):
             """The builder configs that fit this STEP (configs.find), and the one the robot was loaded from."""
@@ -1305,7 +1567,7 @@ class Crafter:
 
             return {"configs": configs.find(self.model.step, self.model.parts), "current": self.model.config}
 
-        @ui.post("/api/config")
+        @self._robot("/api/config")
         def config_load(b):
             """{path}: a builder config (robot.json) loaded into the open robot; the robot before it is kept beside it."""
             self._need()
@@ -1322,7 +1584,7 @@ class Crafter:
                 self._end()
             return {"spec": self.model.spec, "config": self.model.config}
 
-        @ui.post("/api/links_from_subs")
+        @self._robot("/api/links_from_subs")
         def from_subs(b):
             self._need()
             with self.lock:
@@ -1336,7 +1598,7 @@ class Crafter:
             self._sim_sync()
             return {"spec": self.model.spec}
 
-        @ui.post("/api/auto_joints")
+        @self._robot("/api/auto_joints")
         def auto(b):
             self._need()
             with self.lock:
@@ -1512,21 +1774,33 @@ class Crafter:
             threading.Thread(target=self._edit, args=(ops, change), daemon=True).start()
             return {"edit": "running"}
 
+        def chunk(to: Path, b: dict, k: int, n: int) -> Path:
+            """The k-th of n pieces of a file being sent -> TO.SENDER.part (sender: the page's own word for this one: two tabs never write one file)."""
+            who = re.sub(r"\W", "", str(b.get("sender") or ""))[:40]
+            part = to.with_name(f"{to.name}.{who}.part" if who else f"{to.name}.part")
+            part.parent.mkdir(parents=True, exist_ok=True)
+            with self.lock_chunks:
+                if k == 0:
+                    for f in part.parent.glob("*.part"):   # (sendings broken off long ago)
+                        if f != part and time.time() - f.stat().st_mtime > 86400:
+                            f.unlink(missing_ok=True)
+                    self.uploads[str(part)] = 0
+                if self.uploads.get(str(part)) != k:
+                    raise E("chunks out of order: send it again")
+                with part.open("ab" if k else "wb") as f:
+                    f.write(base64.b64decode(b.get("data") or ""))
+                self.uploads[str(part)] = k + 1
+                if k == n - 1:
+                    self.uploads.pop(str(part), None)
+            return part
+
         @ui.post("/api/design_save")
         def design_save(b):
             ours(b)
             k, n = int(b.get("index", 0)), int(b.get("count", 1))
             if not (0 <= k < n <= 400):
                 raise E("chunk index out of range")
-            part = self.model.out / "design" / "saving.part"
-            part.parent.mkdir(parents=True, exist_ok=True)
-            if k == 0:
-                self.design_next = 0
-            if getattr(self, "design_next", None) != k:
-                raise E("chunks out of order: send it again")
-            with part.open("ab" if k else "wb") as f:
-                f.write(base64.b64decode(b.get("data") or ""))
-            self.design_next = k + 1
+            part = chunk(self.model.out / "design" / "saving", b, k, n)
             if k == n - 1:
                 bodies = self.design_bodies.get(str(self.model.step))
                 if not bodies:
@@ -1551,21 +1825,13 @@ class Crafter:
                 self._need()
                 if str(b.get("path") or "") != str(self.model.step):
                     raise E(f"another file was opened meanwhile ({self.model.step.name}): this edit is of {Path(str(b.get('path') or '?')).name}")
+                self._settled()
                 if self.busy:
                     raise E(f"{self.busy} is running: save it back when that is done")
             folder = self.model.out / "steps"
-            folder.mkdir(parents=True, exist_ok=True)
-            part = folder / (name + ".part")
-            if k == 0:
-                self.uploads[name] = 0
-            if self.uploads.get(name) != k:
-                raise E("upload: chunks out of order: send it again")
-            with part.open("ab" if k else "wb") as f:
-                f.write(base64.b64decode(b.get("data") or ""))
-            self.uploads[name] = k + 1
+            part = chunk(folder / name, b, k, n)
             if k < n - 1:
                 return {"received": k + 1, "of": n}
-            self.uploads.pop(name, None)
             if b.get("edited") and b.get("ids"):   # (some of its parts: put back into the assembly, then opened; event "edit" tells)
                 dest = folder / f"{Path(name).stem}-{time.strftime('%Y%m%d-%H%M%S')}{Path(name).suffix}"
                 part.replace(dest)
@@ -1587,7 +1853,7 @@ class Crafter:
             self.open_step(dest)
             return {"received": n, "of": n, "path": str(dest)}
 
-        @ui.post("/api/edit")
+        @self._robot("/api/edit")
         def edit(b):
             self._need()
             ops = [o for o in b.get("ops") or [] if isinstance(o, dict)]
@@ -1597,15 +1863,18 @@ class Crafter:
             threading.Thread(target=self._edit, args=(ops,), daemon=True).start()
             return {"edit": "running"}
 
-        @ui.post("/api/edit_undo")
+        @self._robot("/api/edit_undo")
         def edit_undo(b):
             self._need()
+            self._settled()
             if self.busy:
                 raise E(f"{self.busy} is running: try again when it is done")
             hist = self._history()
             if not hist:
                 raise E("no edit to undo")
             last = hist.pop()
+            if last.get("after") and Path(last["after"]) != self.model.step:   # (started again on another file: its robot is not that edit's)
+                raise E(f"the last edit made {Path(last['after']).name}, and {self.model.step.name} is open: open that one to undo it")
             before, snap = Path(last["before"]), Path(last["robot"])
             if not before.is_file():
                 raise E(f"the version before the edit is gone: {before}")
@@ -1628,11 +1897,89 @@ class Crafter:
         def edits(q):
             return {"edits": self._history()}
 
+        @ui.get("/api/leftovers")
+        def leftovers(q):
+            files = [f for x in self.leftovers() for f in (x.rglob("*") if x.is_dir() else [x]) if f.is_file()]
+            return {"mb": round(sum(f.stat().st_size for f in files) / 1e6, 1), "files": [f.name for f in files if f.suffix.lower() in (".step", ".stp")]}
+
+        @ui.post("/api/leftovers")
+        def leftovers_gone(b):
+            """The undone edits' files removed (no other: leftovers())."""
+            self._need()
+            self._begin("a clean-up")
+            try:
+                gone = self.leftovers()
+                for f in gone:
+                    shutil.rmtree(f, ignore_errors=True) if f.is_dir() else f.unlink(missing_ok=True)
+            finally:
+                self._end()
+            return {"removed": len(gone)}
+
+        @ui.get("/api/asset")
+        def asset_where(q):
+            """The STEP as a fixed asset of robotnode's world (asset.py): where it would go, the libraries here, the last one made."""
+            from model_crafter import asset
+
+            self._need()
+            return {**asset.place(self.model, str(q.get("name") or ""), str(q.get("to") or "")), "libraries": [str(d) for d in asset.libraries()],
+                    "own": str(self.model.out / "assets"), "job": self.asset_job}
+
+        @ui.get("/api/collide")
+        def collide_get(q):
+            """What each part collides as: {parts: {id: how, none, beam, curtain}, own: the ones chosen}."""
+            from model_crafter import asset
+
+            self._need()
+            return {"parts": {str(k): v for k, v in asset.colliding(self.model).items()}, "own": (self.model.spec.get("collide") or {}).get("parts") or {}}
+
+        @ui.post("/api/asset")
+        def asset_make(b):
+            from model_crafter import asset
+
+            self._need()
+            self._same_file(b)
+            at = asset.place(self.model, str(b.get("name") or ""), str(b.get("to") or ""))
+            if not at["ok"]:
+                raise E(at["why"])
+            parts = b.get("parts")
+            if parts is not None and not (isinstance(parts, list) and parts and all(isinstance(i, int) for i in parts)):
+                raise E("parts: the parts to make it of, by their numbers")
+            opts = {k: str(b[k]) for k in ("category", "kind", "description", "up", "origin", "collision", "detail") if b.get(k)}
+            opts["joints"] = b.get("joints") is True
+            if opts["joints"]:
+                parts = None   # (the links' parts)
+            turn = float(b.get("turn_deg") or 0)
+            self._begin("an export")
+            with self.lock:
+                model = ex.frozen(self.model)
+            t0 = time.time()
+            self.asset_job = {"state": "running", "log": "starting"}
+
+            def tell(s):
+                self.asset_job = {"state": "running", "log": s, "elapsed": round(time.time() - t0, 1)}
+                self.ui.publish("asset", self.asset_job)
+
+            def run():
+                try:
+                    self.asset_job = {"state": "done", "result": asset.export_asset(model, at["name"], str(b.get("to") or ""), parts=parts, turn_deg=turn, log=tell, **opts)}
+                except Exception as e:  # noqa: BLE001
+                    if not isinstance(e, ValueError):
+                        traceback.print_exc()
+                    self.asset_job = {"state": "failed", "error": str(e) or type(e).__name__}
+                finally:
+                    self._end()
+                self.ui.publish("asset", self.asset_job)
+
+            threading.Thread(target=run, daemon=True).start()
+            return {"job": self.asset_job}
+
         @ui.post("/api/export")
         def export(b):
             self._need()
+            self._same_file(b)
             ex.check_spec(self.model.spec)
             try:
+                ex.check_folder(self.model.out)
                 ex.check_drive(b.get("runner") or "none", b.get("actuator") or "position", b.get("control") or "position")
             except ValueError as e:
                 raise E(str(e)) from None
@@ -1640,13 +1987,17 @@ class Crafter:
                 stt = ex.studio_folder_state(str(b["studio"]), str(b.get("workspace") or ""))
                 if not stt["ok"]:
                     raise E(stt["why"])
+                if Path(stt["path"]).resolve() == self.model.out:
+                    raise E("this robot's own folder is that studio project already: Create URDF writes it, or choose another name")
             self._begin("an export")
+            with self.lock:   # (the robot as it is now: what is changed while it is built is for the next export)
+                model = ex.frozen(self.model)
             self.job = {"state": "running", "t0": time.time(), "log": []}
             log = self.job["log"]
 
             def run():
                 try:
-                    r = ex.export(self.model, b.get("engine") or "auto", b.get("runner") or "none", float(b.get("chord") or 0.1), b.get("collision") or "parts",
+                    r = ex.export(model, b.get("engine") or "auto", b.get("runner") or "none", float(b.get("chord") or 0.1), b.get("collision") or "parts",
                                   colors=b.get("colors", True) is not False, studio=(b.get("studio") or None), workspace=(b.get("workspace") or None),
                                   actuator=b.get("actuator") or "position", control=b.get("control") or "position",
                                   detail=b.get("detail") or "normal", reference=(b.get("reference") or "").strip() or None,
@@ -1682,7 +2033,7 @@ def serve(step: Path, out: Path, host: str = "127.0.0.1", port: int = 8300, spec
     m = Model(step, out)
     m.spec_from = Path(spec) if spec else None
     c = Crafter(m, host, port, allowed_hosts)
-    if not is_local(host) or allowed_hosts:   # (the page opens, reads and writes files as you: from another machine only with the key)
+    if not is_local(host) or allowed_hosts or os.environ.get("MODEL_CRAFTER_KEY"):   # (the page opens, reads and writes files as you: from another machine only with the key)
         c.ui.key = os.environ.get("MODEL_CRAFTER_KEY") or secrets.token_urlsafe(18)
     c.ui.start()
     return c

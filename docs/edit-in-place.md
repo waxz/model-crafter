@@ -196,9 +196,15 @@ reBot; it ends after 15 minutes without a job). Parts placed many times are mesh
 | reBot B601-DM (35 MB, 326 parts), measured on the server, without the browser | |
 |---|---|
 | First open | 15.8 s, the colours with it (the reading alone 12 s; 20 s before, and the colours read from the file once more) |
-| Move a part, until the new version is open | 14.6 s and 15.0 s (the edit 1.4–2.0 s, the rest reading the new file) |
+| Move a part, until it is seen | 5.7–8.1 s (the first edit after a start 13–17 s: the file is read into memory first) |
+| … until its file is checked | 17–21 s (the first 27 s); an edit or export asked before waits for it |
 | Undo Edit | 0.4 s |
 | Same parts, boxes, masses and colours as before the change | ✓ (centres within 1e-12 mm; 3 placements have another triangle count, from sharing one mesh) |
+
+An edit is seen from memory, then its file is read back and compared: every part's name, faces, volume, centre, inertia and box. Writing a STEP
+changes curved surfaces a little (volumes by up to 0.014 %, centres by 0.0008 mm); after the check the numbers are the file's. A file that
+differs more is opened as it is; one that cannot be read takes the edit back, and the robot as it was by then is kept beside it
+(`steps/<file>.eN.unsaved.robot.json`). A server that ends before the check reads the file at its next start.
 
 One thing at a time: opening, an edit, an undo and an export refuse each other. A file that cannot be read leaves the open one open. The
 page's files are written whole or not at all. Not timed again since: a shape changed in the FreeCAD or SolidCraft view (48–50 s before).

@@ -5,6 +5,7 @@
     {"do": "scan", "step", "out"}             the parts, their meshes and colours into OUT (step_parts.scan_doc, step_colors.read_doc)
     {"do": "hold", "step"}                    read, and kept for the edit that comes
     {"do": "edit" | "take", "step", "out", "job"}   assembly_edit's
+    {"do": "show", "step", "out"}             scan's, of the edit just written to STEP, from memory: seen at once, checked by a scan after
 
 Why it stays: reading a big STEP is most of the work (the reBot, 35 MB: 8 s). A file scanned here is still in memory when it is edited, so
 an edit reads nothing but its own result. Why it is a process of its own: OpenCascade can fail hard on a bad shape; the page then says so,
@@ -122,7 +123,7 @@ def main() -> int:
     from model_crafter import assembly_edit as ae
     from model_crafter import step_parts as sp
 
-    held: dict = {}   # {"key": [path, stamp], "doc", "st"}: the file in memory, as it is on the disk
+    held: dict = {}   # {"key": [path, stamp], "doc", "st"}: the file in memory, as it is on the disk; "made" for "key": an edit written, not read
     log = lambda s: print(s, flush=True)   # noqa: E731
 
     def let_go():
@@ -151,7 +152,13 @@ def main() -> int:
                 d = doc_of(job["step"])
                 held.clear()   # (changed by the edit: no longer the file)
                 res = ae.edit(job["step"], job["out"], job["job"], log, d)
+                held.update(made=[job["out"], stamp(job["out"])], doc=d[0], st=d[1])
                 d = None
+            elif do == "show":
+                if held.get("made") != [job["step"], stamp(job["step"])]:
+                    raise RuntimeError("not the edit just made")
+                res = sp.scan(Path(job["step"]), Path(job["out"]), log, lambda _s: (held["doc"], held["st"]), unchecked=True)
+                let_go()   # (its labels are not the file's: the next edit works on the file)
             else:
                 raise RuntimeError(f"unknown job {do}")
             print("\nRESULT " + json.dumps(res), flush=True)

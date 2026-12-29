@@ -15,6 +15,7 @@
       <button class="rb-big" data-cmd="areplace" data-icon="swap" title="the selected part's shape from another STEP, in the same place">Replace Part</button>
       <button class="rb-big" data-cmd="ainsert" data-icon="insert" title="a STEP added to the assembly">Insert Part</button>
       <button class="rb-big" data-cmd="aundo" data-icon="undo" title="the version before the last edit, with the robot as it was">Undo Edit</button>
+      <button class="rb-big" data-cmd="afree" data-icon="trash" title="remove the files of undone edits from the disk (it says how much, and asks)">Free Disk Space</button>
     </div><div class="rb-gl">Edit the assembly (on the server)</div></div>
     <div class="rb-grp"><div class="rb-cmds">
       <button class="rb-big" data-cmd="explode" data-icon="explode" title="pull the sub-assemblies or the robot links apart">Exploded View</button>
@@ -65,6 +66,10 @@
       <button class="rb-big" data-cmd="urdf" data-icon="urdf" title="create and validate the URDF; write the robot folder">Create URDF</button>
       <button class="rb-big" data-cmd="studio" data-icon="open" title="create the URDF and write it, its config and a project into robot-studio's examples">Export to Studio</button>
     </div><div class="rb-gl">Robot</div></div>
+    <div class="rb-grp"><div class="rb-cmds">
+      <button class="rb-big" data-cmd="asset" data-icon="insert" title="the STEP as an asset of robotnode's world: a table, a bin (no links or joints needed), or a machine with its joints">Export Asset</button>
+      <button class="rb-big" data-cmd="collide" data-icon="check" title="which parts collide (a pusher, wheels, a belt), which are only seen, which is a sensor's beam">Collision Parts</button>
+    </div><div class="rb-gl">Equipment</div></div>
   </div>
 </div>
 

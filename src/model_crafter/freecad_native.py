@@ -41,7 +41,20 @@ def novnc() -> Path | None:
 NEEDS = 2.5   # GB: FreeCAD, its screen and the reBot are 1 GB, reading it again for the edit 0.8
 
 
+_ROOM: dict = {"at": -1e9, "gb": None}
+_ASKING = threading.Lock()
+
+
 def room() -> float | None:
+    """GB of memory left for programs (_room), asked at most every 3 s: in WSL each time starts a program of Windows'."""
+    with _ASKING:
+        if time.monotonic() - _ROOM["at"] > 3.0:
+            _ROOM["gb"] = _room()
+            _ROOM["at"] = time.monotonic()
+        return _ROOM["gb"]
+
+
+def _room() -> float | None:
     """GB of memory left for programs; in WSL Windows' own (when that is used up Windows ends WSL, with everything in it). None: not known."""
     try:
         if os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop") or os.environ.get("WSL_DISTRO_NAME"):
@@ -75,6 +88,7 @@ export DISPLAY=:$(cat {dir}/display)
 unset WAYLAND_DISPLAY
 {app} {boot} 9<&- &
 F=$!
+trap 'exit 0' TERM   # (process 1 of its own space: without this it takes no notice of the next line)
 ( cat <&9 >/dev/null; kill $$ ) &   # (the server is gone)
 wait -n $X $F
 """

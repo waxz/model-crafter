@@ -255,8 +255,9 @@ def _cluster(v: np.ndarray, f: np.ndarray, cells: int) -> tuple[np.ndarray, np.n
     return cen, inv[f][ok][np.sort(ff)]
 
 
-def collision_pieces(merged, parts: list, mode: str) -> tuple[list, list[str]]:
-    """The link's collision meshes (convex each), by mode (COLLISION); -> (meshes, notes)."""
+def collision_pieces(merged, parts: list, mode: str, sure=()) -> tuple[list, list[str]]:
+    """The link's collision meshes (convex each), by mode (COLLISION); sure: the places in `parts` of those chosen to collide, however
+    small; -> (meshes, notes)."""
     import trimesh
 
     notes = []
@@ -264,7 +265,7 @@ def collision_pieces(merged, parts: list, mode: str) -> tuple[list, list[str]]:
         return [merged.convex_hull], notes
     if mode == "parts":
         ext = float(np.linalg.norm(merged.bounds[1] - merged.bounds[0]))
-        keep = [p for p in parts if float(np.linalg.norm(p.bounds[1] - p.bounds[0])) >= SMALL_PART * ext]
+        keep = [p for k, p in enumerate(parts) if k in sure or float(np.linalg.norm(p.bounds[1] - p.bounds[0])) >= SMALL_PART * ext]
         if len(keep) < len(parts):
             notes.append(f"{len(parts) - len(keep)} small part(s) left out of the collision shapes (under {SMALL_PART:.0%} of the link's size)")
         if not keep:   # (only small parts: their hull)
@@ -358,8 +359,11 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
 
     from model_crafter import calibrate
 
+    from model_crafter.model import RAYS, collide_of
+
     order = check(spec)
     name = _name(spec.get("name") or "robot")
+    rest, picked = collide_of(spec)   # (the parts chosen to collide or not; a sensor's ray is no part of the robot)
     mode = str(collision or spec.get("collision") or "parts")
     if mode not in COLLISION:
         raise ValueError(f"collision is one of {', '.join(COLLISION)}")
@@ -382,7 +386,9 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
         j = L.get("joint") or {}
         o = np.asarray(j.get("origin_mm") if L.get("parent") else (spec.get("origin_mm") or [0, 0, 0]), float) * 1e-3
         origins[ln] = o
-        ids = [int(i) for i in L["parts"]]
+        ids = [int(i) for i in L["parts"] if picked.get(int(i)) not in RAYS]
+        if not ids and L["parts"]:
+            raise ValueError(f"link {ln}: only a sensor's beams in it")
         missing = [i for i in ids if f"v{i}" not in meshes.files]
         if missing:
             raise ValueError(f"link {ln}: part {missing[0]} has no mesh yet (Load all parts first)")
@@ -418,7 +424,10 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
             gm = visual_mesh(shift, budget)
             gm.export(vp)
             visuals.append((vp, None, gm))
-        pieces, notes = collision_pieces(shift, [to_link(p) for p in part_meshes], mode)
+        hit = [k for k, i in enumerate(ids) if picked.get(i, "none" if rest == "none" else "") != "none"]
+        some = [to_link(part_meshes[k]) for k in hit]
+        pieces, notes = collision_pieces(shift if len(some) == len(ids) else trimesh.util.concatenate(some), some, mode,
+                                         {n for n, k in enumerate(hit) if ids[k] in picked}) if some else ([], [])
         warn = list(warn) + notes
         warnings += [f"{ln}: {w}" for w in warn]
         cols = []
@@ -448,7 +457,7 @@ def build(spec: dict, meshes, parts_info: list[dict], out: Path, materials: dict
                          visual_kb=round(sum(p.stat().st_size for p, _, _ in visuals) / 1024, 1), visual_colors=[h for _, h, _ in visuals if h], collision=mode, collision_pieces=len(cols),
                          collision_tris=int(sum(len(pc.faces) for pc in pieces)),
                          collision_volume_ratio=round(covered_volume(pieces) / abs(float(shift.volume)), 2)
-                         if abs(float(shift.volume)) > 1e-12 else None,   # what the pieces cover, over the link's own volume (1: tight)
+                         if pieces and abs(float(shift.volume)) > 1e-12 else None,   # what the pieces cover, over the link's own volume (1: tight)
                          density=rho, joint=(j.get("name") if L.get("parent") else None)))
     for L in order:
         if not L.get("parent"):

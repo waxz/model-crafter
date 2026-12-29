@@ -337,11 +337,11 @@ async function dkSync() {   // -> true: the robot has everything that is in the 
   } catch (e) { dkSay(`Not updated: ${dkErr(e)}`); cue(`The robot was not updated: ${dkErr(e)}`); return false; } finally { DK.sending = null; if (!was && DK.on) dkShow(false); dkBar(); }
 }
 async function dkSave(blob) {
-  const CH = 3 << 20, n = Math.max(1, Math.ceil(blob.size / CH)), path = $("file").title;
+  const CH = 3 << 20, n = Math.max(1, Math.ceil(blob.size / CH)), path = $("file").title, sender = newSender();
   for (let k = 0; k < n; k++) {
     const b = new Uint8Array(await blob.slice(k * CH, (k + 1) * CH).arrayBuffer());
     let bin = ""; for (let i = 0; i < b.length; i += 32768) bin += String.fromCharCode.apply(null, b.subarray(i, i + 32768));
-    await vw.api("/api/design_save", { path, index: k, count: n, data: btoa(bin) });
+    await vw.api("/api/design_save", { path, index: k, count: n, sender, data: btoa(bin) });
   }
 }
 function dkEdit(d) {   // (the server's edit, as it goes)

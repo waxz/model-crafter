@@ -139,15 +139,43 @@ def clean_part_mass(d, valid) -> dict:
     return out
 
 
+# what a part collides as, when it was chosen (else the rule's: asset.py's by its size and shape)
+COLLIDE = ("fit", "box", "cylinder", "hull", "convex", "none", "beam", "curtain")   # (beam, curtain: a sensor's ray drawn as a slim part)
+RAYS = ("beam", "curtain")
+COLLIDE_REST = ("fit", "convex", "none")
+
+
+def clean_collide(d, valid) -> dict:
+    """{rest: what the parts without a choice of their own do (COLLIDE_REST), parts: {part id (str): COLLIDE}}; {} when nothing is chosen."""
+    d = d if isinstance(d, dict) else {}
+    out, parts = {}, d.get("parts") if isinstance(d.get("parts"), dict) else {}
+    if d.get("rest") in COLLIDE_REST and d["rest"] != "fit":
+        out["rest"] = d["rest"]
+    if own := {str(int(k)): v for k, v in parts.items() if str(k).isdigit() and int(k) in valid and v in COLLIDE}:
+        out["parts"] = own
+    return out
+
+
+def collide_of(spec: dict) -> tuple[str, dict]:
+    """(what the rest does, {part id: its own choice})."""
+    c = spec.get("collide") or {}
+    return c.get("rest") or "fit", {int(k): v for k, v in (c.get("parts") or {}).items()}
+
+
 def part_mass_model(spec: dict):
     """f(link, part ids) -> (a density each, kg each or None): each part's material (its own, else its link's) times its fill, or its own
     mass. For urdf_builder.build / inertial."""
     rho, pm = materials(), spec.get("part_mass") or {}
+    rays = {i for i, v in collide_of(spec)[1].items() if v in RAYS}   # (a sensor's ray weighs nothing)
 
     def f(L, ids):
         base = rho.get(L.get("material") or "", 2700.0)
         dens, kgs = [], []
         for i in ids:
+            if i in rays:
+                dens.append(0.0)
+                kgs.append(None)
+                continue
             e = pm.get(str(i)) or {}
             dens.append(rho.get(e.get("material") or "", base) * float(e.get("fill") or 1.0))
             kgs.append(e.get("kg"))
@@ -285,12 +313,14 @@ class Model:
                        for k, v in rows.items() if v.get("vol_mm3", 0) > 0}
         return self._exact
 
-    def load(self, log=print) -> None:
+    def load(self, log=print, unchecked: bool = False) -> None:
+        """unchecked: a scan of the edit in memory will do (worker.py's "show"); else one left by a server that ended before its check is read again."""
         self.cache.mkdir(parents=True, exist_ok=True)
         pj, mz = self.cache / "parts.json", self.cache / "meshes.npz"
         if pj.is_file():   # (the folder's name has the file's time in seconds: a file saved twice within one is told by the rest; a scan cut short, too)
             try:
-                had = json.loads(pj.read_text(encoding="utf-8")).get("stamp")
+                had = json.loads(pj.read_text(encoding="utf-8"))
+                had = [] if had.get("unchecked") and not unchecked else had.get("stamp")
             except ValueError:
                 had = []
             if had is not None and had != stamp(self.step):
@@ -404,10 +434,12 @@ class Model:
             whole = sum(vol.get(j, 0) for j in to)
             for j in to:   # (a given mass of a part split into its solids: shared by their volumes, not given to each)
                 pmass[str(j)] = {**v, "kg": float(v["kg"]) * (vol.get(j, 0) / whole if whole > 0 else 1 / len(to))} if len(to) > 1 and isinstance(v, dict) and v.get("kg") else v
+        col = s.get("collide") or {}   # (what the parts collide as, carried over too)
+        col = {**col, "parts": {str(j): v for k, v in (col.get("parts") or {}).items() for j in (moved.get(int(k), []) if moved is not None else [int(k)])}}
         if links:
             self.spec = {"name": clean_name(s.get("name"), "robot"), "origin_mm": list(s.get("origin_mm") or [0, 0, 0]), "links": links, "colors": colors,
                          "part_mass": clean_part_mass(pmass, valid), "build": clean_build(s.get("build")), "reference": clean_reference(s.get("reference")),
-                         "tip": clean_tip(s.get("tip"), {L["name"] for L in links})}
+                         "collide": clean_collide(col, valid), "tip": clean_tip(s.get("tip"), {L["name"] for L in links})}
             if moved is not None:
                 self.save_spec()
 
@@ -415,7 +447,7 @@ class Model:
         self.out.mkdir(parents=True, exist_ok=True)
         tmp = self.spec_file.with_suffix(".tmp")
         used = ({i for L in self.spec["links"] for i in L["parts"]} | {int(k) for k in (self.spec.get("colors") or {})}
-                | {int(k) for k in (self.spec.get("part_mass") or {})})
+                | {int(k) for k in (self.spec.get("part_mass") or {})} | set(collide_of(self.spec)[1]))
         out = {**self.spec, "source": {"file": str(self.step), "stamp": self.cache.name},   # the parts' identity: an edited file's are found again
                "refs": {str(p["id"]): {"name": p["name"], "vol_cm3": p["vol_cm3"], "bbox_mm": p["bbox_mm"]} for p in self.parts if p["id"] in used}}
         tmp.write_text(json.dumps(out, indent=1), encoding="utf-8")
@@ -455,7 +487,7 @@ class Model:
                 said.append(f"{L['name']}: its given inertia does not know its parts changed: weigh them (Create URDF → Inertia)")
         for L in self.spec["links"]:
             L["parts"] = [i for i in L["parts"] if i not in gone]
-        used = {i for L in self.spec["links"] for i in L["parts"]}
+        used = {i for L in self.spec["links"] for i in L["parts"]} | (set(collide_of(self.spec)[1]) - gone)
         z = self.meshes()
         refs = {}
         for q in self.parts:

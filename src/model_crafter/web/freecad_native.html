@@ -10,7 +10,7 @@ import RFB from "/freecad-native/novnc/core/rfb.js";
 const say = (m) => window.parent.postMessage(m, location.origin), text = (t) => { document.getElementById("say").textContent = t; };
 let rfb = null, tries = 0;
 function join() {
-  rfb = new RFB(document.getElementById("screen"), `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/freecad-native/ws`, { shared: true });
+  rfb = new RFB(document.getElementById("screen"), `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/freecad-native/ws?token={{TOKEN}}`, { shared: true });
   rfb.resizeSession = true; rfb.scaleViewport = false; rfb.background = "#2e3440";
   const far = !/^(localhost|127\.|\[::1\])/.test(location.host);
   rfb.qualityLevel = far ? 6 : 9; rfb.compressionLevel = far ? 2 : 0;   // (on this machine the bytes cost nothing, the packing does)

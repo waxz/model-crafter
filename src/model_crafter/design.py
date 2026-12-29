@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from model_crafter import solidcraft
+from model_crafter.step_parts import write_atomic
 
 
 def _files(model) -> tuple[Path, Path]:
@@ -39,8 +40,9 @@ def find(model) -> dict | None:
 def keep(model, src: Path, bodies: list[dict]) -> Path:
     sc, meta = _files(model)
     sc.parent.mkdir(parents=True, exist_ok=True)
+    meta.unlink(missing_ok=True)
     shutil.move(str(src), str(sc))
-    meta.write_text(json.dumps({"source": str(model.step), "stamp": solidcraft.stamp(model.step), "bodies": bodies}), encoding="utf-8")
+    write_atomic(meta, json.dumps({"source": str(model.step), "stamp": solidcraft.stamp(model.step), "bodies": bodies}))
     return sc
 
 
